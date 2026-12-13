@@ -1,4 +1,4 @@
-module ipfix-telemetry-collector
+module github.com/Rodrick01/08-ipfix-telemetry-collector
 
 go 1.25.0
 

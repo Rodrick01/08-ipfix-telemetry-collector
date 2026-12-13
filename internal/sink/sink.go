@@ -9,7 +9,7 @@ import (
 	"os"
 	"sync"
 
-	"ipfix-telemetry-collector/internal/ipfix"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/ipfix"
 )
 
 // Sink receives the flows of each message.

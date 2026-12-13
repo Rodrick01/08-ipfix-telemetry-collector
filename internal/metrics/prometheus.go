@@ -15,7 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
-	"ipfix-telemetry-collector/internal/ipfix"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/ipfix"
 )
 
 // unknownExporter labels the messages of a sender that has not sent a template. Without

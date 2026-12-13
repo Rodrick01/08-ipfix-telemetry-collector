@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"ipfix-telemetry-collector/internal/ipfix"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/ipfix"
 )
 
 func sampleFlows() []ipfix.Flow {

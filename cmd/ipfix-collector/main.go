@@ -18,9 +18,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"ipfix-telemetry-collector/internal/ipfix"
-	"ipfix-telemetry-collector/internal/metrics"
-	"ipfix-telemetry-collector/internal/sink"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/ipfix"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/metrics"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/sink"
 )
 
 const (

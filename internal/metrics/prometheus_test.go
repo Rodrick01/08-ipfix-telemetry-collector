@@ -7,7 +7,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"ipfix-telemetry-collector/internal/ipfix"
+	"github.com/Rodrick01/08-ipfix-telemetry-collector/internal/ipfix"
 )
 
 func TestObserveLabelsByExporterAndProtocol(t *testing.T) {
