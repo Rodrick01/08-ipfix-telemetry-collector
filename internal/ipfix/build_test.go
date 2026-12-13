@@ -105,3 +105,22 @@ func v4Record(src, dst string, srcPort, dstPort uint16, protocol uint8, bytes, p
 func v4Template() []byte {
 	return set(templateSetID, templateRecord(256, v4Fields...))
 }
+
+// octets encodes value as a big-endian integer of the given length.
+func octets(length int, value uint64) []byte {
+	out := make([]byte, length)
+	for i := length - 1; i >= 0; i-- {
+		out[i] = byte(value)
+		value >>= 8
+	}
+	return out
+}
+
+// join concatenates the parts of a record.
+func join(parts ...[]byte) []byte {
+	var out []byte
+	for _, part := range parts {
+		out = append(out, part...)
+	}
+	return out
+}

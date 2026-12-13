@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// Information elements this collector reads. The IDs come from the IANA IPFIX registry.
-// Every other element is skipped by its length.
+// Information elements this collector reads into a flow. The IDs come from the IANA
+// IPFIX registry. The ones about sampling are in sampling.go. Every other element is
+// skipped by its length.
 const (
 	ieOctetDeltaCount          = 1
 	iePacketDeltaCount         = 2
@@ -42,8 +43,15 @@ type Flow struct {
 	DstPort  uint16     `json:"dst_port"`
 	Protocol uint8      `json:"protocol"`
 
+	// Bytes and Packets are the counts as the exporter reported them. When it samples,
+	// they cover the sampled packets only.
 	Bytes   uint64 `json:"bytes"`
 	Packets uint64 `json:"packets"`
+
+	// SamplingRate says how the exporter picked the packets it counted: one in
+	// SamplingRate. It is 1 when the exporter announced that it counts every packet and 0
+	// when it announced nothing.
+	SamplingRate float64 `json:"sampling_rate"`
 
 	InInterface  uint32 `json:"in_interface"`
 	OutInterface uint32 `json:"out_interface"`
@@ -54,9 +62,25 @@ type Flow struct {
 	End   time.Time `json:"end,omitzero"`
 }
 
-// decodeRecord reads one record laid out as t from the start of b. It fills flow with the
+// Scale returns the factor that turns Bytes and Packets into an estimate of the traffic
+// the exporter saw: the sampling rate, or 1 when none is known.
+func (f *Flow) Scale() float64 {
+	if f.SamplingRate > 0 {
+		return f.SamplingRate
+	}
+	return 1
+}
+
+// record is what one data record carried: the flow, and the sampling elements, which
+// need the state of the exporter to become a rate.
+type record struct {
+	flow     Flow
+	sampling samplingElements
+}
+
+// decodeRecord reads one record laid out as t from the start of b. It fills rec with the
 // elements it knows and returns the number of bytes the record took.
-func decodeRecord(b []byte, t *Template, flow *Flow) (int, error) {
+func decodeRecord(b []byte, t *Template, rec *record) (int, error) {
 	offset := 0
 	for _, field := range t.Fields {
 		length := int(field.Length)
@@ -81,7 +105,7 @@ func decodeRecord(b []byte, t *Template, flow *Flow) (int, error) {
 			return 0, errors.New("record cut short")
 		}
 		if field.Enterprise == 0 {
-			flow.set(field.ID, b[offset:offset+length])
+			rec.set(field.ID, b[offset:offset+length])
 		}
 		offset += length
 	}
@@ -90,7 +114,8 @@ func decodeRecord(b []byte, t *Template, flow *Flow) (int, error) {
 
 // set stores the value of one information element. Elements it does not know, and
 // values with a length the element cannot have, are ignored.
-func (f *Flow) set(id uint16, value []byte) {
+func (r *record) set(id uint16, value []byte) {
+	f := &r.flow
 	switch id {
 	case ieOctetDeltaCount:
 		f.Bytes = unsigned(value)
@@ -126,6 +151,29 @@ func (f *Flow) set(id uint16, value []byte) {
 		f.Start = time.UnixMilli(int64(unsigned(value))).UTC()
 	case ieFlowEndMilliseconds:
 		f.End = time.UnixMilli(int64(unsigned(value))).UTC()
+
+	case ieSamplingInterval, ieSamplerRandomInterval:
+		r.sampling.interval = unsigned(value)
+		r.sampling.present = true
+	case ieSamplingPacketInterval:
+		r.sampling.packetInterval = unsigned(value)
+		r.sampling.present = true
+	case ieSamplingPacketSpace:
+		r.sampling.packetSpace = unsigned(value)
+		r.sampling.hasPacketSpace = true
+		r.sampling.present = true
+	case ieSamplingSize:
+		r.sampling.size = unsigned(value)
+		r.sampling.present = true
+	case ieSamplingPopulation:
+		r.sampling.population = unsigned(value)
+		r.sampling.present = true
+	case ieSamplingProbability:
+		r.sampling.probability = float(value)
+		r.sampling.present = true
+	case ieSelectorID, ieSamplerID:
+		r.sampling.selector = unsigned(value)
+		r.sampling.hasSelector = true
 	}
 }
 

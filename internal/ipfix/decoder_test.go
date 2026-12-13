@@ -211,7 +211,9 @@ func TestTemplateWithdrawal(t *testing.T) {
 	}
 }
 
-func TestOptionsRecordsAreCountedAndSkipped(t *testing.T) {
+// TestOptionsRecordsAreCounted sends options records that say nothing about sampling:
+// they are counted and nothing else is taken from them.
+func TestOptionsRecordsAreCounted(t *testing.T) {
 	d := NewDecoder(0)
 
 	template := set(optionsTemplateSetID, optionsTemplateRecord(500, 1,
@@ -418,6 +420,17 @@ func FuzzDecode(f *testing.F) {
 	f.Add(message(0, 1, set(templateSetID, templateRecord(300,
 		Field{ID: 82, Length: variableLength}, Field{ID: 100, Length: 4, Enterprise: 9})), set(300, []byte{255, 0, 3, 'a', 'b', 'c', 1, 2, 3, 4})))
 	f.Add(message(0, 1, set(optionsTemplateSetID, optionsTemplateRecord(500, 1, Field{ID: 149, Length: 4})), set(500, make([]byte, 8))))
+
+	// Sampling announced for the stream and for a selector, and in the flow record.
+	streamTemplate, streamData := streamSampling(1, 9)
+	f.Add(message(0, 1, v4Template(), streamTemplate, streamData, set(256, oneFlow)))
+	f.Add(message(0, 1,
+		set(optionsTemplateSetID, optionsTemplateRecord(263, 1,
+			Field{ID: ieSelectorID, Length: 4}, Field{ID: ieSamplingSize, Length: 1}, Field{ID: ieSamplingPopulation, Length: 1})),
+		set(263, []byte{0, 0, 0, 15, 1, 10}),
+		set(templateSetID, templateRecord(257, Field{ID: ieSelectorID, Length: 4}, Field{ID: ieSamplingProbability, Length: 8}, Field{ID: ieOctetDeltaCount, Length: 4})),
+		set(257, join(octets(4, 15), octets(8, 0x3f847ae147ae147b), octets(4, 1500))),
+	))
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		d := NewDecoder(0)

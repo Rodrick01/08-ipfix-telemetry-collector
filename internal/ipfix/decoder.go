@@ -1,8 +1,9 @@
 // Package ipfix decodes IPFIX messages (RFC 7011) received over UDP.
 //
 // A Decoder keeps the templates of every exporter it hears from and turns data sets into
-// flow records. It also follows the sequence number of each exporter to count the records
-// that never arrived.
+// flow records. It remembers the sampling rate an exporter announces and notes it on each
+// flow. It also follows the sequence number of each exporter to count the records that
+// never arrived.
 package ipfix
 
 import (
@@ -36,7 +37,7 @@ const (
 )
 
 // streamKey identifies what RFC 7011 calls a transport session and an observation
-// domain: templates and sequence numbers are scoped to it.
+// domain: templates, sampling rates and sequence numbers are scoped to it.
 type streamKey struct {
 	exporter netip.AddrPort
 	domain   uint32
@@ -45,6 +46,9 @@ type streamKey struct {
 // stream is the state kept for one exporter and observation domain.
 type stream struct {
 	templates map[uint16]*Template
+
+	// samplers holds the sampling rates announced in options records.
+	samplers map[samplerKey]sampler
 
 	// next is the sequence number expected in the next message. It is only meaningful
 	// while synced is true.
@@ -59,8 +63,8 @@ type Result struct {
 	// Templates counts the template and options template records accepted.
 	Templates int
 
-	// OptionsRecords counts the data records described by an options template. They are
-	// counted and skipped.
+	// OptionsRecords counts the data records described by an options template. They
+	// carry no flow: the decoder takes the sampling rate from the ones that announce one.
 	OptionsRecords int
 
 	// DroppedDataSets counts the data sets whose template is not known.
@@ -88,8 +92,8 @@ type Decoder struct {
 	streams map[streamKey]*stream
 }
 
-// NewDecoder returns a decoder that forgets a template when it has not been refreshed
-// for lifetime. A lifetime of zero means DefaultTemplateLifetime.
+// NewDecoder returns a decoder that forgets a template or a sampling rate when it has not
+// been refreshed for lifetime. A lifetime of zero means DefaultTemplateLifetime.
 func NewDecoder(lifetime time.Duration) *Decoder {
 	if lifetime <= 0 {
 		lifetime = DefaultTemplateLifetime
@@ -180,7 +184,7 @@ func (d *Decoder) Decode(payload []byte, exporter netip.AddrPort) (result Result
 				countable = false
 				break
 			}
-			if err := decodeDataSet(content, template, base, &result); err != nil {
+			if err := d.decodeDataSet(st, content, template, base, now, &result); err != nil {
 				st.synced = false
 				return result, fmt.Errorf("data set %d: %w", setID, err)
 			}
@@ -223,8 +227,9 @@ func (d *Decoder) Templates() int {
 	return total
 }
 
-// Sweep forgets the templates that expired and the exporters left without any. Call it
-// from time to time, so an exporter that went away does not hold memory forever.
+// Sweep forgets the templates and sampling rates that expired and the exporters left
+// without any template. Call it from time to time, so an exporter that went away does not
+// hold memory forever.
 func (d *Decoder) Sweep() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -234,6 +239,11 @@ func (d *Decoder) Sweep() {
 		for id, template := range st.templates {
 			if now.Sub(template.seen) > d.lifetime {
 				delete(st.templates, id)
+			}
+		}
+		for selector, known := range st.samplers {
+			if now.Sub(known.seen) > d.lifetime {
+				delete(st.samplers, selector)
 			}
 		}
 		if len(st.templates) == 0 {
@@ -297,17 +307,18 @@ func (st *stream) lookup(id uint16, now time.Time, lifetime time.Duration) *Temp
 	return template
 }
 
-// decodeDataSet decodes every record of a data set. Bytes left over that cannot hold a
-// record are padding.
-func decodeDataSet(content []byte, template *Template, base Flow, result *Result) error {
+// decodeDataSet decodes every record of a data set. A flow record is added to the result
+// with the sampling rate that applies to it. An options record is counted, and what it
+// announces is remembered in st. Bytes left over that cannot hold a record are padding.
+func (d *Decoder) decodeDataSet(st *stream, content []byte, template *Template, base Flow, now time.Time, result *Result) error {
 	if !template.IsOptions() {
 		// minLength is the shortest record, so this is the most the set can hold.
 		result.Flows = slices.Grow(result.Flows, len(content)/template.minLength)
 	}
 
 	for len(content) >= template.minLength {
-		flow := base
-		size, err := decodeRecord(content, template, &flow)
+		rec := record{flow: base}
+		size, err := decodeRecord(content, template, &rec)
 		if err != nil {
 			return err
 		}
@@ -315,8 +326,12 @@ func decodeDataSet(content []byte, template *Template, base Flow, result *Result
 
 		if template.IsOptions() {
 			result.OptionsRecords++
+			if err := st.learnSampling(&rec.sampling, now); err != nil {
+				return err
+			}
 		} else {
-			result.Flows = append(result.Flows, flow)
+			rec.flow.SamplingRate = st.samplingRate(&rec.sampling, now, d.lifetime)
+			result.Flows = append(result.Flows, rec.flow)
 		}
 	}
 	return nil
