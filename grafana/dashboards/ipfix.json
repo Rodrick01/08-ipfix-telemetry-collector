@@ -1,5 +1,5 @@
 {
-  "title": "IPFIX Telemetry & SRE Metrics",
+  "title": "IPFIX collector",
   "panels": [
     {
       "type": "stat",

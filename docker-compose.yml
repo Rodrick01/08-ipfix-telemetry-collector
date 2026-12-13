@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   ipfix-collector:
     build: .
@@ -7,8 +5,6 @@ services:
       - "4739:4739/udp"
       - "2112:2112"
     restart: unless-stopped
-    environment:
-      - GOMAXPROCS=4
 
   prometheus:
     image: prom/prometheus:latest
