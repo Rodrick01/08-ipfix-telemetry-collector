@@ -1,5 +1,7 @@
 # 08-ipfix-telemetry-collector
 
+[![ci](https://github.com/Rodrick01/08-ipfix-telemetry-collector/actions/workflows/ci.yml/badge.svg)](https://github.com/Rodrick01/08-ipfix-telemetry-collector/actions/workflows/ci.yml)
+
 Skeleton of an IPFIX (NetFlow v10) collector in Go.
 
 **It receives and frames IPFIX messages. It does not decode flow records yet.**
@@ -23,18 +25,20 @@ Skeleton of an IPFIX (NetFlow v10) collector in Go.
 
 ## Status
 
-Checked on 2026-12-13 with Go 1.26.
-
-- `go build ./...` and `go vet ./...` pass.
+- CI runs `gofmt`, `go vet`, `go build` and the container image build on every push.
 - It has not been run against a real exporter.
-- The container image build is not verified. The Dockerfile uses the Go 1.22 image while
-  `go.mod` asks for Go 1.25.
 
 ## Run
 
 ```bash
 go run ./cmd/ipfix-collector
 curl localhost:2112/metrics
+```
+
+Or, with Prometheus and Grafana:
+
+```bash
+docker compose up --build
 ```
 
 ## Next
