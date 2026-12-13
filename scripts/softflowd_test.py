@@ -355,7 +355,8 @@ def main():
         softflowd_command += ["-s", str(args.sampling)]
     softflowd_command.append(CAPTURE_FILTER)
 
-    print(f"softflowd package: {run(['dpkg-query', '-W', 'softflowd'], check=False).strip()}")
+    if shutil.which("dpkg-query"):
+        print(f"softflowd package: {run(['dpkg-query', '-W', 'softflowd'], check=False).strip()}")
     print(f"softflowd command: {' '.join(softflowd_command)}", flush=True)
 
     checks = Checks()
@@ -382,7 +383,7 @@ def main():
         ])
         wait_for("the collector to serve its metrics", lambda: scrape(metrics_url) is not None)
 
-        # tcpdump keeps the datagrams softflowd exports, to show them if a check fails.
+        # tcpdump keeps the datagrams softflowd exports, to print them at the end.
         start("tcpdump", SUDO + ["tcpdump", "-i", "lo", "--immediate-mode", "-U", "-Z", "root", "-w", capture_path,
                                  f"udp and dst port {args.ipfix_port}"])
         wait_for("tcpdump to start", lambda: "listening on" in read_text(logs["tcpdump"]))
@@ -440,7 +441,8 @@ def main():
             run(SUDO + ["ip", "-6", "address", "delete", address, "dev", "lo"], check=False)
 
     group("softflowd statistics", exporter.get("text", ""))
-    group("collector metrics", "\n".join(f"{series} {value:g}" for series, value in sorted(metrics.items()) if series.startswith("ipfix_")))
+    group("collector metrics", "\n".join(f"{series} {int(value) if value.is_integer() else value}"
+                                         for series, value in sorted(metrics.items()) if series.startswith("ipfix_")))
     group(f"first flows of {len(flows)}", "\n".join(json.dumps(flow) for flow in flows[:5]))
     try:
         datagrams = export_datagrams(capture_path)
