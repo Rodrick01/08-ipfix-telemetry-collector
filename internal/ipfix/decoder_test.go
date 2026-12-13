@@ -2,87 +2,448 @@ package ipfix
 
 import (
 	"encoding/binary"
-	"io"
-	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
-
-	"github.com/prometheus/client_golang/prometheus/testutil"
-
-	"ipfix-telemetry-collector/internal/metrics"
+	"time"
 )
 
-func newTestDecoder() *Decoder {
-	return NewDecoder(slog.New(slog.NewTextHandler(io.Discard, nil)))
-}
+func mustDecode(t *testing.T, d *Decoder, payload []byte, exporter netip.AddrPort) Result {
+	t.Helper()
 
-// message builds an IPFIX message with the given version and sets.
-func message(version uint16, sets ...[]byte) []byte {
-	msg := make([]byte, headerLength)
-	binary.BigEndian.PutUint16(msg[0:2], version)
-	binary.BigEndian.PutUint32(msg[12:16], 1) // observation domain
-	for _, set := range sets {
-		msg = append(msg, set...)
+	result, err := d.Decode(payload, exporter)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	binary.BigEndian.PutUint16(msg[2:4], uint16(len(msg)))
-	return msg
+	return result
 }
 
-// set builds a set with the given ID and body. declaredLength overrides the length field
-// when it is not zero.
-func set(id uint16, body []byte, declaredLength uint16) []byte {
-	out := make([]byte, setHeaderLength, setHeaderLength+len(body))
-	binary.BigEndian.PutUint16(out[0:2], id)
-	length := uint16(setHeaderLength + len(body))
-	if declaredLength != 0 {
-		length = declaredLength
+func TestDecodeFlows(t *testing.T) {
+	d := NewDecoder(0)
+
+	payload := message(0, 7,
+		v4Template(),
+		set(256,
+			v4Record("10.0.0.1", "10.0.0.2", 51000, 443, 6, 1500, 3),
+			v4Record("10.0.0.3", "10.0.0.4", 53, 5353, 17, 120, 1),
+		),
+	)
+	result := mustDecode(t, d, payload, exporterA)
+
+	if result.Templates != 1 || len(result.Flows) != 2 || result.DroppedDataSets != 0 {
+		t.Fatalf("got %d templates, %d flows and %d dropped sets", result.Templates, len(result.Flows), result.DroppedDataSets)
 	}
-	binary.BigEndian.PutUint16(out[2:4], length)
-	return append(out, body...)
+	if !result.KnownExporter {
+		t.Error("an exporter that sent a template should be known")
+	}
+
+	want := Flow{
+		Exporter:          netip.MustParseAddr("192.0.2.1"),
+		ObservationDomain: 7,
+		ExportTime:        time.Unix(testExportTime, 0).UTC(),
+		SrcAddr:           netip.MustParseAddr("10.0.0.1"),
+		DstAddr:           netip.MustParseAddr("10.0.0.2"),
+		SrcPort:           51000,
+		DstPort:           443,
+		Protocol:          6,
+		Bytes:             1500,
+		Packets:           3,
+	}
+	if result.Flows[0] != want {
+		t.Errorf("got  %+v\nwant %+v", result.Flows[0], want)
+	}
+	if second := result.Flows[1]; second.Protocol != 17 || second.Bytes != 120 || second.DstPort != 5353 {
+		t.Errorf("the second record was not decoded: %+v", second)
+	}
 }
 
-func TestParseUDPRejectsBadMessages(t *testing.T) {
+func TestTemplateIsRememberedAcrossMessages(t *testing.T) {
+	d := NewDecoder(0)
+
+	mustDecode(t, d, message(0, 1, v4Template()), exporterA)
+	result := mustDecode(t, d, message(0, 1, set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))), exporterA)
+
+	if len(result.Flows) != 1 {
+		t.Fatalf("got %d flows, want 1", len(result.Flows))
+	}
+	if d.Templates() != 1 {
+		t.Errorf("got %d templates known, want 1", d.Templates())
+	}
+}
+
+func TestDataSetWithoutTemplateIsDropped(t *testing.T) {
+	d := NewDecoder(0)
+
+	result := mustDecode(t, d, message(0, 1, set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))), exporterA)
+
+	if result.DroppedDataSets != 1 || len(result.Flows) != 0 {
+		t.Errorf("got %d dropped sets and %d flows, want 1 and 0", result.DroppedDataSets, len(result.Flows))
+	}
+	if result.KnownExporter {
+		t.Error("an exporter that sent no template should not be known")
+	}
+}
+
+func TestTemplatesAreScopedToExporterAndDomain(t *testing.T) {
+	d := NewDecoder(0)
+	data := set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))
+
+	mustDecode(t, d, message(0, 1, v4Template()), exporterA)
+
+	if result := mustDecode(t, d, message(0, 1, data), exporterB); result.DroppedDataSets != 1 {
+		t.Error("another exporter should not share the template")
+	}
+	if result := mustDecode(t, d, message(0, 2, data), exporterA); result.DroppedDataSets != 1 {
+		t.Error("another observation domain should not share the template")
+	}
+	if result := mustDecode(t, d, message(0, 1, data), exporterA); len(result.Flows) != 1 {
+		t.Error("the exporter and domain that sent the template should decode the data")
+	}
+}
+
+func TestVariableLengthAndEnterpriseFieldsAreSkipped(t *testing.T) {
+	d := NewDecoder(0)
+
+	template := set(templateSetID, templateRecord(300,
+		Field{ID: 82, Length: variableLength},    // interfaceName, short form
+		Field{ID: 83, Length: variableLength},    // interfaceDescription, long form
+		Field{ID: 100, Length: 4, Enterprise: 9}, // an element of a private enterprise
+		Field{ID: ieOctetDeltaCount, Length: 4},  // sent in four octets instead of eight
+		Field{ID: ieProtocolIdentifier, Length: 1},
+	))
+
+	long := strings.Repeat("x", 300)
+	var record []byte
+	record = append(record, 4)
+	record = append(record, "eth0"...)
+	record = append(record, 255)
+	record = binary.BigEndian.AppendUint16(record, uint16(len(long)))
+	record = append(record, long...)
+	record = append(record, 0xde, 0xad, 0xbe, 0xef)
+	record = binary.BigEndian.AppendUint32(record, 9000)
+	record = append(record, 17)
+
+	result := mustDecode(t, d, message(0, 1, template, set(300, record, record)), exporterA)
+
+	if len(result.Flows) != 2 {
+		t.Fatalf("got %d flows, want 2", len(result.Flows))
+	}
+	for _, flow := range result.Flows {
+		if flow.Bytes != 9000 || flow.Protocol != 17 {
+			t.Errorf("got bytes=%d protocol=%d, want 9000 and 17", flow.Bytes, flow.Protocol)
+		}
+	}
+}
+
+func TestDecodeIPv6AndTimestamps(t *testing.T) {
+	d := NewDecoder(0)
+
+	template := set(templateSetID, templateRecord(400,
+		Field{ID: ieSourceIPv6Address, Length: 16},
+		Field{ID: ieDestinationIPv6Address, Length: 16},
+		Field{ID: ieFlowStartMilliseconds, Length: 8},
+		Field{ID: ieFlowEndSeconds, Length: 4},
+		Field{ID: ieBGPSourceASNumber, Length: 4},
+		Field{ID: ieIngressInterface, Length: 2},
+	))
+
+	var record []byte
+	record = append(record, netip.MustParseAddr("2001:db8::1").AsSlice()...)
+	record = append(record, netip.MustParseAddr("2001:db8::2").AsSlice()...)
+	record = binary.BigEndian.AppendUint64(record, 1_700_000_000_500)
+	record = binary.BigEndian.AppendUint32(record, 1_700_000_060)
+	record = binary.BigEndian.AppendUint32(record, 64512)
+	record = binary.BigEndian.AppendUint16(record, 12)
+
+	result := mustDecode(t, d, message(0, 1, template, set(400, record)), exporterA)
+	if len(result.Flows) != 1 {
+		t.Fatalf("got %d flows, want 1", len(result.Flows))
+	}
+
+	flow := result.Flows[0]
+	if flow.SrcAddr != netip.MustParseAddr("2001:db8::1") || flow.DstAddr != netip.MustParseAddr("2001:db8::2") {
+		t.Errorf("got addresses %s and %s", flow.SrcAddr, flow.DstAddr)
+	}
+	if !flow.Start.Equal(time.UnixMilli(1_700_000_000_500)) || !flow.End.Equal(time.Unix(1_700_000_060, 0)) {
+		t.Errorf("got start %s and end %s", flow.Start, flow.End)
+	}
+	if flow.SrcAS != 64512 || flow.InInterface != 12 {
+		t.Errorf("got AS %d and interface %d", flow.SrcAS, flow.InInterface)
+	}
+}
+
+func TestPaddingIsIgnored(t *testing.T) {
+	d := NewDecoder(0)
+
+	payload := message(0, 1,
+		pad(v4Template(), 2),
+		pad(set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1)), 3),
+	)
+	result := mustDecode(t, d, payload, exporterA)
+
+	if result.Templates != 1 || len(result.Flows) != 1 {
+		t.Errorf("got %d templates and %d flows, want 1 and 1", result.Templates, len(result.Flows))
+	}
+}
+
+func TestTemplateWithdrawal(t *testing.T) {
+	d := NewDecoder(0)
+	data := set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))
+
+	mustDecode(t, d, message(0, 1, v4Template(), set(templateSetID, templateRecord(257, v4Fields...))), exporterA)
+	if d.Templates() != 2 {
+		t.Fatalf("got %d templates, want 2", d.Templates())
+	}
+
+	// Withdraw template 256 alone.
+	mustDecode(t, d, message(0, 1, set(templateSetID, templateRecord(256))), exporterA)
+	if d.Templates() != 1 {
+		t.Errorf("got %d templates after the withdrawal, want 1", d.Templates())
+	}
+	if result := mustDecode(t, d, message(0, 1, data), exporterA); result.DroppedDataSets != 1 {
+		t.Error("data for a withdrawn template should be dropped")
+	}
+
+	// Withdraw every data template: the record carries the set ID.
+	mustDecode(t, d, message(0, 1, set(templateSetID, templateRecord(templateSetID))), exporterA)
+	if d.Templates() != 0 {
+		t.Errorf("got %d templates after withdrawing all, want 0", d.Templates())
+	}
+}
+
+func TestOptionsRecordsAreCountedAndSkipped(t *testing.T) {
+	d := NewDecoder(0)
+
+	template := set(optionsTemplateSetID, optionsTemplateRecord(500, 1,
+		Field{ID: 149, Length: 4}, // observationDomainId, the scope
+		Field{ID: 41, Length: 8},  // exportedMessageTotalCount
+	))
+	record := make([]byte, 12)
+
+	result := mustDecode(t, d, message(0, 1, template, set(500, record, record, record)), exporterA)
+
+	if result.OptionsRecords != 3 || len(result.Flows) != 0 {
+		t.Errorf("got %d options records and %d flows, want 3 and 0", result.OptionsRecords, len(result.Flows))
+	}
+}
+
+func TestSequenceTracking(t *testing.T) {
+	d := NewDecoder(0)
+	one := set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))
+	two := set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1), v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))
+
+	// The first message only sets the reference: nothing can be missing before it.
+	if result := mustDecode(t, d, message(100, 1, v4Template(), two), exporterA); result.LostRecords != 0 {
+		t.Errorf("got %d lost records on the first message", result.LostRecords)
+	}
+	// Two records were sent, so the next message starts at 102.
+	if result := mustDecode(t, d, message(102, 1, one), exporterA); result.LostRecords != 0 || result.SequenceReset {
+		t.Errorf("got %+v for a message in order", result)
+	}
+	// 103 was expected and 108 arrived: five records never came.
+	if result := mustDecode(t, d, message(108, 1, one), exporterA); result.LostRecords != 5 {
+		t.Errorf("got %d lost records, want 5", result.LostRecords)
+	}
+	// The exporter restarted and counts from zero again.
+	if result := mustDecode(t, d, message(0, 1, one), exporterA); !result.SequenceReset || result.LostRecords != 0 {
+		t.Errorf("got %+v for a sequence that went backwards", result)
+	}
+	if result := mustDecode(t, d, message(1, 1, one), exporterA); result.LostRecords != 0 || result.SequenceReset {
+		t.Errorf("got %+v after the reset", result)
+	}
+}
+
+func TestSequenceIsNotJudgedAfterAnUncountableMessage(t *testing.T) {
+	d := NewDecoder(0)
+	one := set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))
+
+	mustDecode(t, d, message(0, 1, v4Template(), one), exporterA)
+	// A data set without a template hides how many records it carried.
+	mustDecode(t, d, message(1, 1, set(999, make([]byte, 40))), exporterA)
+
+	if result := mustDecode(t, d, message(50, 1, one), exporterA); result.LostRecords != 0 {
+		t.Errorf("got %d lost records, want none: the count was unknown", result.LostRecords)
+	}
+	if result := mustDecode(t, d, message(51, 1, one), exporterA); result.LostRecords != 0 {
+		t.Errorf("got %d lost records once back in step", result.LostRecords)
+	}
+}
+
+func TestTemplatesExpire(t *testing.T) {
+	d := NewDecoder(10 * time.Minute)
+	clock := time.Unix(testExportTime, 0)
+	d.now = func() time.Time { return clock }
+	data := set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))
+
+	mustDecode(t, d, message(0, 1, v4Template()), exporterA)
+
+	clock = clock.Add(9 * time.Minute)
+	if result := mustDecode(t, d, message(0, 1, data), exporterA); len(result.Flows) != 1 {
+		t.Fatal("the template should still be valid after nine minutes")
+	}
+
+	// A refresh restarts the lifetime.
+	mustDecode(t, d, message(1, 1, v4Template()), exporterA)
+	clock = clock.Add(9 * time.Minute)
+	if result := mustDecode(t, d, message(1, 1, data), exporterA); len(result.Flows) != 1 {
+		t.Fatal("a refreshed template should still be valid")
+	}
+
+	clock = clock.Add(2 * time.Minute)
+	if result := mustDecode(t, d, message(2, 1, data), exporterA); result.DroppedDataSets != 1 {
+		t.Error("the template should have expired")
+	}
+}
+
+func TestSweepForgetsExpiredTemplatesAndIdleExporters(t *testing.T) {
+	d := NewDecoder(10 * time.Minute)
+	clock := time.Unix(testExportTime, 0)
+	d.now = func() time.Time { return clock }
+
+	mustDecode(t, d, message(0, 1, v4Template()), exporterA)
+	mustDecode(t, d, message(0, 1, v4Template()), exporterB)
+
+	clock = clock.Add(6 * time.Minute)
+	mustDecode(t, d, message(0, 1, v4Template()), exporterB)
+
+	clock = clock.Add(6 * time.Minute)
+	d.Sweep()
+
+	if d.Templates() != 1 {
+		t.Errorf("got %d templates, want only the refreshed one", d.Templates())
+	}
+	if len(d.streams) != 1 {
+		t.Errorf("got %d exporters, want the idle one gone", len(d.streams))
+	}
+}
+
+func TestMalformedMessages(t *testing.T) {
+	badLength := message(0, 1)
+	binary.BigEndian.PutUint16(badLength[2:4], 200)
+
+	version9 := message(0, 1)
+	binary.BigEndian.PutUint16(version9[0:2], 9)
+
+	shortSet := message(0, 1, []byte{1, 0, 0, 2})
+	overrunSet := message(0, 1, []byte{1, 0, 0, 64})
+
+	cutTemplate := set(templateSetID, templateRecord(256, v4Fields...))
+	cutTemplate = cutTemplate[:len(cutTemplate)-3]
+	binary.BigEndian.PutUint16(cutTemplate[2:4], uint16(len(cutTemplate)))
+
+	cutVariable := []byte{10, 'a', 'b'} // claims ten octets, carries two
+
 	tests := []struct {
 		name    string
 		payload []byte
 		want    string
 	}{
 		{"too short", []byte{0, 10, 0, 4}, "too short"},
-		{"NetFlow v9", message(9), "unsupported version"},
-		{"set length below the header", message(ipfixVersion, set(256, nil, 2)), "invalid set length"},
-		{"set past the end", message(ipfixVersion, set(256, []byte{1, 2}, 64)), "past the end"},
+		{"NetFlow v9", version9, "unsupported version"},
+		{"length past the datagram", badLength, "does not fit"},
+		{"set length below the header", shortSet, "has length 2"},
+		{"set past the message", overrunSet, "has length 64"},
+		{"reserved set ID", message(0, 1, set(5)), "reserved set ID 5"},
+		{"template ID below 256", message(0, 1, set(templateSetID, templateRecord(100, v4Fields...))), "invalid template ID 100"},
+		{"template cut short", message(0, 1, cutTemplate), "cut short"},
+		{"template with no length", message(0, 1, set(templateSetID, templateRecord(256, Field{ID: 1, Length: 0}))), "no length"},
+		{"options template without scope", message(0, 1, set(optionsTemplateSetID, optionsTemplateRecord(256, 0, Field{ID: 1, Length: 4}))), "scope fields"},
+		{"variable field past the set", message(0, 1,
+			set(templateSetID, templateRecord(256, Field{ID: 82, Length: variableLength})),
+			set(256, cutVariable)), "cut short"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			before := testutil.ToFloat64(metrics.ParseErrors)
-
-			err := newTestDecoder().ParseUDP(tt.payload, nil)
+			_, err := NewDecoder(0).Decode(tt.payload, exporterA)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("got %v, want an error containing %q", err, tt.want)
-			}
-			if got := testutil.ToFloat64(metrics.ParseErrors) - before; got != 1 {
-				t.Errorf("parse errors went up by %v, want 1", got)
+				t.Errorf("got %v, want an error containing %q", err, tt.want)
 			}
 		})
 	}
 }
 
-func TestParseUDPAcceptsAnEmptyMessage(t *testing.T) {
-	if err := newTestDecoder().ParseUDP(message(ipfixVersion), nil); err != nil {
-		t.Errorf("unexpected error: %v", err)
+func TestTrailingBytesInsideTheMessage(t *testing.T) {
+	payload := append(message(0, 1), 0, 0)
+	binary.BigEndian.PutUint16(payload[2:4], uint16(len(payload)))
+
+	_, err := NewDecoder(0).Decode(payload, exporterA)
+	if err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+		t.Errorf("got %v, want an error about trailing bytes", err)
 	}
 }
 
-func TestDataSetWithoutTemplateIsDropped(t *testing.T) {
-	before := testutil.ToFloat64(metrics.DataSetsDropped)
+func TestLimitsOnExportersAndTemplates(t *testing.T) {
+	t.Run("templates per exporter", func(t *testing.T) {
+		d := NewDecoder(0)
+		for id := 0; id < maxTemplatesPerStream; id++ {
+			mustDecode(t, d, message(0, 1, set(templateSetID, templateRecord(uint16(minTemplateID+id), v4Fields...))), exporterA)
+		}
 
-	payload := message(ipfixVersion, set(256, []byte{1, 2, 3, 4}, 0), set(257, []byte{5, 6}, 0))
-	if err := newTestDecoder().ParseUDP(payload, nil); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		_, err := d.Decode(message(0, 1, set(templateSetID, templateRecord(60000, v4Fields...))), exporterA)
+		if err == nil || !strings.Contains(err.Error(), "too many templates") {
+			t.Errorf("got %v, want the template limit", err)
+		}
+		// Refreshing a template that is already known is still allowed.
+		mustDecode(t, d, message(0, 1, v4Template()), exporterA)
+	})
+
+	t.Run("exporters", func(t *testing.T) {
+		d := NewDecoder(0)
+		for domain := uint32(0); domain < maxStreams; domain++ {
+			mustDecode(t, d, message(0, domain, v4Template()), exporterA)
+		}
+
+		_, err := d.Decode(message(0, maxStreams, v4Template()), exporterA)
+		if err == nil || !strings.Contains(err.Error(), "too many exporters") {
+			t.Errorf("got %v, want the exporter limit", err)
+		}
+	})
+
+	t.Run("senders without templates take no room", func(t *testing.T) {
+		d := NewDecoder(0)
+		for domain := uint32(0); domain < 10; domain++ {
+			mustDecode(t, d, message(0, domain, set(256, make([]byte, 29))), exporterA)
+		}
+		if len(d.streams) != 0 {
+			t.Errorf("got %d exporters remembered, want none", len(d.streams))
+		}
+	})
+}
+
+// FuzzDecode checks that no input makes the decoder panic or read out of bounds.
+func FuzzDecode(f *testing.F) {
+	f.Add(message(0, 1))
+	f.Add(message(0, 1, v4Template(), set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))))
+	f.Add(message(0, 1, set(templateSetID, templateRecord(300,
+		Field{ID: 82, Length: variableLength}, Field{ID: 100, Length: 4, Enterprise: 9})), set(300, []byte{255, 0, 3, 'a', 'b', 'c', 1, 2, 3, 4})))
+	f.Add(message(0, 1, set(optionsTemplateSetID, optionsTemplateRecord(500, 1, Field{ID: 149, Length: 4})), set(500, make([]byte, 8))))
+
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		d := NewDecoder(0)
+		// The same input twice: the second pass runs against whatever templates the first
+		// one left behind.
+		_, _ = d.Decode(payload, exporterA)
+		_, _ = d.Decode(payload, exporterA)
+	})
+}
+
+func BenchmarkDecode(b *testing.B) {
+	records := make([][]byte, 20)
+	for i := range records {
+		records[i] = v4Record("10.0.0.1", "10.0.0.2", 51000, 443, 6, 1500, 3)
 	}
+	d := NewDecoder(0)
+	if _, err := d.Decode(message(0, 1, v4Template()), exporterA); err != nil {
+		b.Fatal(err)
+	}
+	payload := message(0, 1, set(256, records...))
 
-	if got := testutil.ToFloat64(metrics.DataSetsDropped) - before; got != 2 {
-		t.Errorf("dropped data sets went up by %v, want 2", got)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	for b.Loop() {
+		if _, err := d.Decode(payload, exporterA); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

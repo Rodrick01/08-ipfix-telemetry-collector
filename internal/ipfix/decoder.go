@@ -1,17 +1,18 @@
-// Package ipfix parses IPFIX messages (RFC 7011).
+// Package ipfix decodes IPFIX messages (RFC 7011) received over UDP.
 //
-// It is a skeleton: it validates the message header and walks the sets, but it does not
-// store templates or decode data records yet.
+// A Decoder keeps the templates of every exporter it hears from and turns data sets into
+// flow records. It also follows the sequence number of each exporter to count the records
+// that never arrived.
 package ipfix
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
-	"log/slog"
-	"net"
+	"net/netip"
+	"slices"
 	"sync"
-
-	"ipfix-telemetry-collector/internal/metrics"
+	"time"
 )
 
 const (
@@ -23,103 +24,300 @@ const (
 	minDataSetID         = 256
 )
 
-// FieldSpecifier is one field of a template.
-type FieldSpecifier struct {
-	InformationElementID uint16
-	FieldLength          uint16
+// Limits on the state kept for input that anyone can send over UDP.
+const (
+	// DefaultTemplateLifetime is how long a template is kept without being refreshed.
+	// RFC 7011 leaves the value to the collector; exporters commonly refresh every ten
+	// minutes, so this allows two refreshes to be lost.
+	DefaultTemplateLifetime = 30 * time.Minute
+
+	maxStreams            = 1024
+	maxTemplatesPerStream = 1024
+)
+
+// streamKey identifies what RFC 7011 calls a transport session and an observation
+// domain: templates and sequence numbers are scoped to it.
+type streamKey struct {
+	exporter netip.AddrPort
+	domain   uint32
 }
 
-// TemplateRecord describes the layout of the data records that use it.
-type TemplateRecord struct {
-	TemplateID uint16
-	FieldCount uint16
-	Fields     []FieldSpecifier
+// stream is the state kept for one exporter and observation domain.
+type stream struct {
+	templates map[uint16]*Template
+
+	// next is the sequence number expected in the next message. It is only meaningful
+	// while synced is true.
+	next   uint32
+	synced bool
 }
 
-// Decoder parses IPFIX messages and keeps the templates it has seen, by observation
-// domain and template ID.
+// Result is what one message carried.
+type Result struct {
+	Flows []Flow
+
+	// Templates counts the template and options template records accepted.
+	Templates int
+
+	// OptionsRecords counts the data records described by an options template. They are
+	// counted and skipped.
+	OptionsRecords int
+
+	// DroppedDataSets counts the data sets whose template is not known.
+	DroppedDataSets int
+
+	// LostRecords is the gap between the sequence number expected and the one received.
+	LostRecords uint64
+
+	// SequenceReset is set when the sequence number went backwards, as it does when an
+	// exporter restarts.
+	SequenceReset bool
+
+	// KnownExporter is set when the exporter has a place in the decoder, which it gets
+	// by sending a template.
+	KnownExporter bool
+}
+
+// Decoder decodes the messages of any number of exporters. It is safe for concurrent
+// use.
 type Decoder struct {
-	logger *slog.Logger
+	lifetime time.Duration
+	now      func() time.Time
 
-	mu        sync.RWMutex
-	templates map[uint32]map[uint16]*TemplateRecord
+	mu      sync.Mutex
+	streams map[streamKey]*stream
 }
 
-// NewDecoder returns a decoder with no templates.
-func NewDecoder(logger *slog.Logger) *Decoder {
+// NewDecoder returns a decoder that forgets a template when it has not been refreshed
+// for lifetime. A lifetime of zero means DefaultTemplateLifetime.
+func NewDecoder(lifetime time.Duration) *Decoder {
+	if lifetime <= 0 {
+		lifetime = DefaultTemplateLifetime
+	}
 	return &Decoder{
-		logger:    logger,
-		templates: make(map[uint32]map[uint16]*TemplateRecord),
+		lifetime: lifetime,
+		now:      time.Now,
+		streams:  make(map[streamKey]*stream),
 	}
 }
 
-// ParseUDP parses one IPFIX message as it was read from a UDP datagram.
-func (d *Decoder) ParseUDP(payload []byte, remote net.Addr) error {
+// Decode parses one IPFIX message sent by exporter. On an error, the templates accepted
+// before the error are kept and the flows decoded before it are returned.
+func (d *Decoder) Decode(payload []byte, exporter netip.AddrPort) (result Result, err error) {
 	if len(payload) < headerLength {
-		metrics.ParseErrors.Inc()
-		return fmt.Errorf("message too short: %d bytes", len(payload))
+		return result, fmt.Errorf("message too short: %d bytes", len(payload))
 	}
-
-	version := binary.BigEndian.Uint16(payload[0:2])
-	if version != ipfixVersion {
-		metrics.ParseErrors.Inc()
-		return fmt.Errorf("unsupported version %d, want %d", version, ipfixVersion)
+	if version := binary.BigEndian.Uint16(payload[0:2]); version != ipfixVersion {
+		return result, fmt.Errorf("unsupported version %d, want %d", version, ipfixVersion)
 	}
-
-	// Bytes 2 to 12 hold the message length, the export time and the sequence number.
-	// None of them is used yet.
-	domainID := binary.BigEndian.Uint32(payload[12:16])
-
-	offset := headerLength
-	for offset+setHeaderLength <= len(payload) {
-		setID := binary.BigEndian.Uint16(payload[offset : offset+2])
-		setLength := int(binary.BigEndian.Uint16(payload[offset+2 : offset+4]))
-
-		if setLength < setHeaderLength {
-			metrics.ParseErrors.Inc()
-			return fmt.Errorf("invalid set length %d", setLength)
-		}
-		if offset+setLength > len(payload) {
-			metrics.ParseErrors.Inc()
-			return fmt.Errorf("set %d runs past the end of the message", setID)
-		}
-
-		body := payload[offset+setHeaderLength : offset+setLength]
-		switch {
-		case setID == templateSetID || setID == optionsTemplateSetID:
-			d.parseTemplateSet(domainID, body)
-		case setID >= minDataSetID:
-			d.parseDataSet(domainID, setID, body)
-		}
-
-		offset += setLength
+	length := int(binary.BigEndian.Uint16(payload[2:4]))
+	if length < headerLength || length > len(payload) {
+		return result, fmt.Errorf("message length %d does not fit a datagram of %d bytes", length, len(payload))
 	}
+	exportTime := time.Unix(int64(binary.BigEndian.Uint32(payload[4:8])), 0).UTC()
+	sequence := binary.BigEndian.Uint32(payload[8:12])
+	domain := binary.BigEndian.Uint32(payload[12:16])
 
-	return nil
-}
-
-// parseTemplateSet is a placeholder. It makes room for the observation domain, but it
-// does not read or store the template records.
-func (d *Decoder) parseTemplateSet(domainID uint32, _ []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if _, ok := d.templates[domainID]; !ok {
-		d.templates[domainID] = make(map[uint16]*TemplateRecord)
+	// An exporter gets a place in the decoder once it has sent a template. Until then
+	// there is nothing to remember about it, so stray datagrams cost no memory.
+	key := streamKey{exporter: exporter, domain: domain}
+	st, known := d.streams[key]
+	result.KnownExporter = known
+	if !known {
+		st = &stream{templates: make(map[uint16]*Template)}
+		defer func() {
+			if len(st.templates) == 0 {
+				return
+			}
+			if len(d.streams) >= maxStreams {
+				if err == nil {
+					err = fmt.Errorf("too many exporters: %d", len(d.streams))
+				}
+				return
+			}
+			d.streams[key] = st
+			result.KnownExporter = true
+		}()
 	}
-	d.logger.Debug("template set received, not stored", slog.Uint64("domain", uint64(domainID)))
+	now := d.now()
+
+	base := Flow{Exporter: exporter.Addr().Unmap(), ObservationDomain: domain, ExportTime: exportTime}
+
+	// countable stays true while every data set of the message could be counted. A data
+	// set without a template hides how many records it carries.
+	countable := true
+
+	body := payload[headerLength:length]
+	for len(body) > 0 {
+		if len(body) < setHeaderLength {
+			st.synced = false
+			return result, errors.New("trailing bytes after the last set")
+		}
+		setID := binary.BigEndian.Uint16(body[0:2])
+		setLength := int(binary.BigEndian.Uint16(body[2:4]))
+		if setLength < setHeaderLength || setLength > len(body) {
+			st.synced = false
+			return result, fmt.Errorf("set %d has length %d with %d bytes left", setID, setLength, len(body))
+		}
+		content := body[setHeaderLength:setLength]
+
+		switch {
+		case setID == templateSetID || setID == optionsTemplateSetID:
+			accepted, err := st.readTemplates(content, setID, now)
+			result.Templates += accepted
+			if err != nil {
+				st.synced = false
+				return result, err
+			}
+
+		case setID >= minDataSetID:
+			template := st.lookup(setID, now, d.lifetime)
+			if template == nil {
+				result.DroppedDataSets++
+				countable = false
+				break
+			}
+			if err := decodeDataSet(content, template, base, &result); err != nil {
+				st.synced = false
+				return result, fmt.Errorf("data set %d: %w", setID, err)
+			}
+
+		default:
+			st.synced = false
+			return result, fmt.Errorf("reserved set ID %d", setID)
+		}
+
+		body = body[setLength:]
+	}
+
+	// The sequence number of a message is the number of data records sent before it.
+	if st.synced && sequence != st.next {
+		if gap := sequence - st.next; gap < 1<<31 {
+			result.LostRecords = uint64(gap)
+		} else {
+			result.SequenceReset = true
+		}
+	}
+	if countable {
+		st.next = sequence + uint32(len(result.Flows)+result.OptionsRecords)
+		st.synced = true
+	} else {
+		st.synced = false
+	}
+
+	return result, nil
 }
 
-// parseDataSet looks up the template of a data set. No template is stored yet, so every
-// data set is counted as dropped. The records themselves are not decoded.
-func (d *Decoder) parseDataSet(domainID uint32, templateID uint16, _ []byte) {
-	d.mu.RLock()
-	template := d.templates[domainID][templateID]
-	d.mu.RUnlock()
+// Templates returns the number of templates currently known.
+func (d *Decoder) Templates() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-	if template == nil {
-		metrics.DataSetsDropped.Inc()
-		return
+	total := 0
+	for _, st := range d.streams {
+		total += len(st.templates)
 	}
-	metrics.FlowsProcessed.Inc()
+	return total
+}
+
+// Sweep forgets the templates that expired and the exporters left without any. Call it
+// from time to time, so an exporter that went away does not hold memory forever.
+func (d *Decoder) Sweep() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := d.now()
+	for key, st := range d.streams {
+		for id, template := range st.templates {
+			if now.Sub(template.seen) > d.lifetime {
+				delete(st.templates, id)
+			}
+		}
+		if len(st.templates) == 0 {
+			delete(d.streams, key)
+		}
+	}
+}
+
+// readTemplates reads the records of a template set or an options template set. It
+// returns how many templates it stored.
+func (st *stream) readTemplates(content []byte, setID uint16, now time.Time) (int, error) {
+	options := setID == optionsTemplateSetID
+	accepted := 0
+
+	// Fewer than four bytes cannot hold a record: they are padding.
+	for len(content) >= 4 {
+		template, size, err := parseTemplateRecord(content, options)
+		if err != nil {
+			return accepted, err
+		}
+		content = content[size:]
+
+		switch {
+		case len(template.Fields) > 0:
+			if _, known := st.templates[template.ID]; !known && len(st.templates) >= maxTemplatesPerStream {
+				return accepted, fmt.Errorf("too many templates: %d", len(st.templates))
+			}
+			template.seen = now
+			st.templates[template.ID] = template
+			accepted++
+
+		case template.ID == setID:
+			// A withdrawal that names the set ID withdraws every template of that kind.
+			for id, known := range st.templates {
+				if known.IsOptions() == options {
+					delete(st.templates, id)
+				}
+			}
+
+		case template.ID >= minTemplateID:
+			delete(st.templates, template.ID)
+
+		default:
+			// A zero ID with no fields is padding: nothing follows it.
+			return accepted, nil
+		}
+	}
+	return accepted, nil
+}
+
+// lookup returns the template with the given ID, unless it expired.
+func (st *stream) lookup(id uint16, now time.Time, lifetime time.Duration) *Template {
+	template, ok := st.templates[id]
+	if !ok {
+		return nil
+	}
+	if now.Sub(template.seen) > lifetime {
+		delete(st.templates, id)
+		return nil
+	}
+	return template
+}
+
+// decodeDataSet decodes every record of a data set. Bytes left over that cannot hold a
+// record are padding.
+func decodeDataSet(content []byte, template *Template, base Flow, result *Result) error {
+	if !template.IsOptions() {
+		// minLength is the shortest record, so this is the most the set can hold.
+		result.Flows = slices.Grow(result.Flows, len(content)/template.minLength)
+	}
+
+	for len(content) >= template.minLength {
+		flow := base
+		size, err := decodeRecord(content, template, &flow)
+		if err != nil {
+			return err
+		}
+		content = content[size:]
+
+		if template.IsOptions() {
+			result.OptionsRecords++
+		} else {
+			result.Flows = append(result.Flows, flow)
+		}
+	}
+	return nil
 }
