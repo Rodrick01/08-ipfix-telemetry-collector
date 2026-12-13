@@ -144,13 +144,13 @@ func (r *record) set(id uint16, value []byte) {
 			f.DstAddr = addr
 		}
 	case ieFlowStartSeconds:
-		f.Start = time.Unix(int64(unsigned(value)), 0).UTC()
+		f.Start = date(unsigned(value), 1000)
 	case ieFlowEndSeconds:
-		f.End = time.Unix(int64(unsigned(value)), 0).UTC()
+		f.End = date(unsigned(value), 1000)
 	case ieFlowStartMilliseconds:
-		f.Start = time.UnixMilli(int64(unsigned(value))).UTC()
+		f.Start = date(unsigned(value), 1)
 	case ieFlowEndMilliseconds:
-		f.End = time.UnixMilli(int64(unsigned(value))).UTC()
+		f.End = date(unsigned(value), 1)
 
 	case ieSamplingInterval, ieSamplerRandomInterval:
 		r.sampling.interval = unsigned(value)
@@ -175,6 +175,19 @@ func (r *record) set(id uint16, value []byte) {
 		r.sampling.selector = unsigned(value)
 		r.sampling.hasSelector = true
 	}
+}
+
+// lastMillisecond is 9999-12-31T23:59:59.999Z in milliseconds since 1970.
+const lastMillisecond = 253402300799999
+
+// date turns a count of seconds or milliseconds since 1970 into a time; unit is the
+// milliseconds in one count. A value past the year 9999 is not a date an exporter means
+// and cannot be written as JSON: it gives the zero time, as if the element was missing.
+func date(count, unit uint64) time.Time {
+	if count > lastMillisecond/unit {
+		return time.Time{}
+	}
+	return time.UnixMilli(int64(count * unit)).UTC()
 }
 
 // unsigned reads a big-endian unsigned integer of one to eight octets. IPFIX lets an

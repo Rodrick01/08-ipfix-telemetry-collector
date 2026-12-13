@@ -2,6 +2,7 @@ package ipfix
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"net/netip"
 	"strings"
 	"testing"
@@ -169,6 +170,42 @@ func TestDecodeIPv6AndTimestamps(t *testing.T) {
 	}
 	if flow.SrcAS != 64512 || flow.InInterface != 12 {
 		t.Errorf("got AS %d and interface %d", flow.SrcAS, flow.InInterface)
+	}
+}
+
+// TestTimesNoCalendarHoldsAreLeftOut sends times far past the year 9999. Such a flow
+// could not be written as JSON, so the times are dropped and the rest of it is kept.
+func TestTimesNoCalendarHoldsAreLeftOut(t *testing.T) {
+	d := NewDecoder(0)
+
+	template := set(templateSetID, templateRecord(400,
+		Field{ID: ieFlowStartMilliseconds, Length: 8},
+		Field{ID: ieFlowEndMilliseconds, Length: 8},
+		Field{ID: ieOctetDeltaCount, Length: 4},
+	))
+	seconds := set(templateSetID, templateRecord(401,
+		Field{ID: ieFlowStartSeconds, Length: 8}, // wider than the element is
+		Field{ID: ieFlowEndSeconds, Length: 4},
+		Field{ID: ieOctetDeltaCount, Length: 4},
+	))
+
+	result := mustDecode(t, d, message(0, 1, template, seconds,
+		set(400, join(octets(8, 1<<62), octets(8, 1_700_000_000_500), octets(4, 1500))),
+		set(401, join(octets(8, 1<<40), octets(4, 1_700_000_060), octets(4, 120))),
+	), exporterA)
+	if len(result.Flows) != 2 {
+		t.Fatalf("got %d flows, want 2", len(result.Flows))
+	}
+
+	first, second := result.Flows[0], result.Flows[1]
+	if !first.Start.IsZero() || !first.End.Equal(time.UnixMilli(1_700_000_000_500)) || first.Bytes != 1500 {
+		t.Errorf("got start %s, end %s and %d bytes", first.Start, first.End, first.Bytes)
+	}
+	if !second.Start.IsZero() || !second.End.Equal(time.Unix(1_700_000_060, 0)) || second.Bytes != 120 {
+		t.Errorf("got start %s, end %s and %d bytes", second.Start, second.End, second.Bytes)
+	}
+	if _, err := json.Marshal(result.Flows); err != nil {
+		t.Errorf("the flows cannot be written as JSON: %v", err)
 	}
 }
 
@@ -413,7 +450,8 @@ func TestLimitsOnExportersAndTemplates(t *testing.T) {
 	})
 }
 
-// FuzzDecode checks that no input makes the decoder panic or read out of bounds.
+// FuzzDecode checks that no input makes the decoder panic or read out of bounds, and
+// that whatever it decodes can be written as JSON.
 func FuzzDecode(f *testing.F) {
 	f.Add(message(0, 1))
 	f.Add(message(0, 1, v4Template(), set(256, v4Record("10.0.0.1", "10.0.0.2", 1, 2, 6, 10, 1))))
@@ -432,12 +470,22 @@ func FuzzDecode(f *testing.F) {
 		set(257, join(octets(4, 15), octets(8, 0x3f847ae147ae147b), octets(4, 1500))),
 	))
 
+	// Times in seconds and in milliseconds.
+	f.Add(message(0, 1,
+		set(templateSetID, templateRecord(400, Field{ID: ieFlowStartMilliseconds, Length: 8}, Field{ID: ieFlowEndSeconds, Length: 4})),
+		set(400, join(octets(8, 1_700_000_000_500), octets(4, 1_700_000_060))),
+	))
+
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		d := NewDecoder(0)
-		// The same input twice: the second pass runs against whatever templates the first
-		// one left behind.
-		_, _ = d.Decode(payload, exporterA)
-		_, _ = d.Decode(payload, exporterA)
+		// The same input twice: the second pass runs against whatever templates and
+		// sampling rates the first one left behind.
+		for range 2 {
+			result, _ := d.Decode(payload, exporterA)
+			if _, err := json.Marshal(result.Flows); err != nil {
+				t.Fatalf("the flows cannot be written as JSON: %v", err)
+			}
+		}
 	})
 }
 
