@@ -56,10 +56,8 @@ type stream struct {
 	systemInit     time.Time
 	systemInitSeen time.Time
 
-	// next is the sequence number expected in the next message. It is only meaningful
-	// while synced is true.
-	next   uint32
-	synced bool
+	// sequence follows the sequence numbers, to count the records that never arrived.
+	sequence sequenceTracker
 }
 
 // Result is what one message carried.
@@ -169,13 +167,13 @@ func (d *Decoder) Decode(payload []byte, exporter netip.AddrPort) (result Result
 	body := payload[headerLength:length]
 	for len(body) > 0 {
 		if len(body) < setHeaderLength {
-			st.synced = false
+			st.sequence.forget()
 			return result, errors.New("trailing bytes after the last set")
 		}
 		setID := binary.BigEndian.Uint16(body[0:2])
 		setLength := int(binary.BigEndian.Uint16(body[2:4]))
 		if setLength < setHeaderLength || setLength > len(body) {
-			st.synced = false
+			st.sequence.forget()
 			return result, fmt.Errorf("set %d has length %d with %d bytes left", setID, setLength, len(body))
 		}
 		content := body[setHeaderLength:setLength]
@@ -185,7 +183,7 @@ func (d *Decoder) Decode(payload []byte, exporter netip.AddrPort) (result Result
 			accepted, err := st.readTemplates(content, setID, now)
 			result.Templates += accepted
 			if err != nil {
-				st.synced = false
+				st.sequence.forget()
 				return result, err
 			}
 
@@ -197,33 +195,19 @@ func (d *Decoder) Decode(payload []byte, exporter netip.AddrPort) (result Result
 				break
 			}
 			if err := d.decodeDataSet(st, content, template, base, now, &result); err != nil {
-				st.synced = false
+				st.sequence.forget()
 				return result, fmt.Errorf("data set %d: %w", setID, err)
 			}
 
 		default:
-			st.synced = false
+			st.sequence.forget()
 			return result, fmt.Errorf("reserved set ID %d", setID)
 		}
 
 		body = body[setLength:]
 	}
 
-	// The sequence number of a message is the number of data records sent before it.
-	if st.synced && sequence != st.next {
-		if gap := sequence - st.next; gap < 1<<31 {
-			result.LostRecords = uint64(gap)
-		} else {
-			result.SequenceReset = true
-		}
-	}
-	if countable {
-		st.next = sequence + uint32(len(result.Flows)+result.OptionsRecords)
-		st.synced = true
-	} else {
-		st.synced = false
-	}
-
+	result.LostRecords, result.SequenceReset = st.sequence.follow(sequence, len(result.Flows), result.OptionsRecords, countable)
 	return result, nil
 }
 

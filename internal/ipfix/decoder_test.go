@@ -308,6 +308,116 @@ func TestSequenceIsNotJudgedAfterAnUncountableMessage(t *testing.T) {
 	}
 }
 
+// flowSet builds a data set of template 256 with the given number of records.
+func flowSet(records int) []byte {
+	parts := make([][]byte, records)
+	for i := range parts {
+		parts[i] = oneFlow
+	}
+	return set(256, parts...)
+}
+
+// TestSequenceNumbersCountedLikeSoftflowd replays the sequence numbers softflowd 1.1.1
+// sent in CI: each one counts the flow records sent so far with the ones of its own
+// message included, and the options record of the first message is not counted.
+func TestSequenceNumbersCountedLikeSoftflowd(t *testing.T) {
+	d := NewDecoder(0)
+	template, data := streamSampling(1, 9)
+
+	messages := []struct {
+		sequence uint32
+		payload  []byte
+	}{
+		{22, message(22, 0, v4Template(), template, data, flowSet(22))},
+		{54, message(54, 0, flowSet(32))},
+		{86, message(86, 0, flowSet(32))},
+		{111, message(111, 0, flowSet(25))},
+		{121, message(121, 0, flowSet(10))},
+	}
+	for _, m := range messages {
+		result := mustDecode(t, d, m.payload, exporterA)
+		if result.LostRecords != 0 || result.SequenceReset {
+			t.Errorf("message %d: got %d lost records and reset=%v, want a message in step", m.sequence, result.LostRecords, result.SequenceReset)
+		}
+	}
+
+	// 131 would follow with ten records: 171 means that forty never came.
+	if result := mustDecode(t, d, message(171, 0, flowSet(10)), exporterA); result.LostRecords != 40 || result.SequenceReset {
+		t.Errorf("got %d lost records and reset=%v, want 40 lost", result.LostRecords, result.SequenceReset)
+	}
+	// A message that is only a template refresh carries no record and repeats the number.
+	if result := mustDecode(t, d, message(171, 0, v4Template()), exporterA); result.LostRecords != 0 || result.SequenceReset {
+		t.Errorf("got %+v for a message without records", result)
+	}
+	// The count started again.
+	if result := mustDecode(t, d, message(5, 0, flowSet(5)), exporterA); !result.SequenceReset || result.LostRecords != 0 {
+		t.Errorf("got %d lost records and reset=%v, want a reset", result.LostRecords, result.SequenceReset)
+	}
+	if result := mustDecode(t, d, message(8, 0, flowSet(3)), exporterA); result.LostRecords != 0 || result.SequenceReset {
+		t.Errorf("got %+v after the reset", result)
+	}
+}
+
+// sequenceStep is one message of a sequence test: its sequence number, the flow records
+// it carries and the lost records the decoder should report for it.
+type sequenceStep struct {
+	name     string
+	sequence uint32
+	records  int
+	lost     uint64
+}
+
+// runSequence sends the steps as messages of one exporter. The first one carries the
+// template.
+func runSequence(t *testing.T, steps []sequenceStep) {
+	t.Helper()
+
+	d := NewDecoder(0)
+	for i, step := range steps {
+		sets := [][]byte{flowSet(step.records)}
+		if i == 0 {
+			sets = [][]byte{v4Template(), flowSet(step.records)}
+		}
+		result := mustDecode(t, d, message(step.sequence, 1, sets...), exporterA)
+		if result.LostRecords != step.lost || result.SequenceReset {
+			t.Errorf("%s (sequence %d): got %d lost records and reset=%v, want %d lost",
+				step.name, step.sequence, result.LostRecords, result.SequenceReset, step.lost)
+		}
+	}
+}
+
+// TestSequenceLossThatLooksLikeTheOtherNumbering has an exporter that follows RFC 7011
+// lose three records just before a message with three records more than the last one:
+// the number softflowd would send with nothing lost. The decoder already knows how this
+// exporter counts, so it reports the loss.
+func TestSequenceLossThatLooksLikeTheOtherNumbering(t *testing.T) {
+	runSequence(t, []sequenceStep{
+		{"the first message is the reference", 100, 2, 0},
+		{"the count before the message, as in RFC 7011", 102, 5, 0},
+		{"in step", 107, 1, 0},
+		{"three records missing", 111, 4, 3},
+		{"in step", 115, 2, 0},
+		{"in step", 117, 6, 0},
+		{"one record missing", 124, 2, 1},
+	})
+}
+
+// TestSequenceNumberingDecidedWrong starts with the same coincidence, before the decoder
+// knows how the exporter counts: the first message that tells the two ways apart comes
+// after a loss and fits the wrong one. The loss is missed and the next message is
+// measured the wrong way. The one after that corrects the decision.
+func TestSequenceNumberingDecidedWrong(t *testing.T) {
+	runSequence(t, []sequenceStep{
+		{"the first message is the reference", 100, 2, 0},
+		// A message with sequence number 102 and three records never arrives.
+		{"taken for softflowd with nothing lost", 105, 5, 0},
+		{"in step by RFC 7011, measured the other way", 110, 1, 4},
+		{"the decision is corrected", 111, 3, 0},
+		{"in step", 114, 2, 0},
+		{"five records missing", 121, 4, 5},
+	})
+}
+
 func TestTemplatesExpire(t *testing.T) {
 	d := NewDecoder(10 * time.Minute)
 	clock := time.Unix(testExportTime, 0)
