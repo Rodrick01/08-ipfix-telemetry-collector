@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'work/**']
   pull_request:
 
 permissions:
@@ -21,7 +21,9 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go build ./...
-      - run: go test ./...
+      - run: go test -race ./...
+      - name: Fuzz the decoder for a short while
+        run: go test -run='^$' -fuzz=FuzzDecode -fuzztime=30s ./internal/ipfix
 
   image:
     name: container image
@@ -29,3 +31,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t ipfix-collector:ci .
+      - name: Start the collector
+        run: |
+          docker run -d --name collector -p 4739:4739/udp -p 2112:2112 ipfix-collector:ci -flows stdout
+          for attempt in $(seq 1 20); do
+            curl -sf localhost:2112/metrics >/dev/null && exit 0
+            sleep 0.5
+          done
+          docker logs collector
+          exit 1
+      - name: Send one IPFIX message and read the counters
+        run: |
+          python3 scripts/send_ipfix.py 127.0.0.1 4739
+          for attempt in $(seq 1 20); do
+            if curl -sf localhost:2112/metrics | grep -Eq '^ipfix_flow_records_total\{exporter="[^"]+"\} 2$'; then
+              curl -sf localhost:2112/metrics | grep -E '^ipfix_(flow|templates|records|data_sets|parse)'
+              echo "--- flows written by the collector"
+              docker logs collector 2>/dev/null
+              test "$(docker logs collector 2>/dev/null | grep -c '"src_addr"')" = 2
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "the flow counter never reached 2"
+          curl -s localhost:2112/metrics | grep ipfix_ || true
+          docker logs collector
+          exit 1

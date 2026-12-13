@@ -5,13 +5,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o ipfix-collector ./cmd/ipfix-collector
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o ipfix-collector ./cmd/ipfix-collector
 
-FROM alpine:latest
-WORKDIR /root/
-COPY --from=builder /app/ipfix-collector .
+FROM alpine:3.22
+RUN adduser -D -u 10001 collector
+USER collector
+COPY --from=builder /app/ipfix-collector /usr/local/bin/ipfix-collector
 
 EXPOSE 4739/udp
 EXPOSE 2112
 
-CMD ["./ipfix-collector"]
+ENTRYPOINT ["ipfix-collector"]
