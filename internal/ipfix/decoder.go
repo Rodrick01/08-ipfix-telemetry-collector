@@ -58,6 +58,11 @@ type stream struct {
 
 // Result is what one message carried.
 type Result struct {
+	// ObservationDomain and Sequence come from the message header. They are zero when
+	// the header could not be read.
+	ObservationDomain uint32
+	Sequence          uint32
+
 	Flows []Flow
 
 	// Templates counts the template and options template records accepted.
@@ -121,6 +126,7 @@ func (d *Decoder) Decode(payload []byte, exporter netip.AddrPort) (result Result
 	exportTime := time.Unix(int64(binary.BigEndian.Uint32(payload[4:8])), 0).UTC()
 	sequence := binary.BigEndian.Uint32(payload[8:12])
 	domain := binary.BigEndian.Uint32(payload[12:16])
+	result.ObservationDomain, result.Sequence = domain, sequence
 
 	d.mu.Lock()
 	defer d.mu.Unlock()

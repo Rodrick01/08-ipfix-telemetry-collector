@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -42,6 +43,7 @@ type config struct {
 	metricsListen    string
 	flows            string
 	templateLifetime time.Duration
+	debug            bool
 }
 
 func main() {
@@ -50,10 +52,15 @@ func main() {
 	flag.StringVar(&cfg.metricsListen, "metrics", ":2112", "TCP address to serve /metrics on")
 	flag.StringVar(&cfg.flows, "flows", "none", `where to write the flows as JSON lines: "none", "stdout" or a file`)
 	flag.DurationVar(&cfg.templateLifetime, "template-lifetime", ipfix.DefaultTemplateLifetime,
-		"how long a template is kept without being refreshed")
+		"how long a template or a sampling rate is kept without being refreshed")
+	flag.BoolVar(&cfg.debug, "debug", false, "log every message received and why a message was rejected")
 	flag.Parse()
 
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	level := slog.LevelInfo
+	if cfg.debug {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -161,7 +168,9 @@ func readLoop(ctx context.Context, logger *slog.Logger, conn *net.UDPConn, decod
 		result, err := decoder.Decode(buf[:n], remote)
 		if err != nil {
 			metrics.ParseErrors.Inc()
-			logger.Debug("message rejected", slog.String("error", err.Error()), slog.String("from", remote.String()))
+		}
+		if logger.Enabled(ctx, slog.LevelDebug) {
+			logMessage(ctx, logger, remote, n, result, err)
 		}
 		metrics.Observe(remote.Addr(), result)
 		if result.Templates > 0 {
@@ -174,4 +183,27 @@ func readLoop(ctx context.Context, logger *slog.Logger, conn *net.UDPConn, decod
 			}
 		}
 	}
+}
+
+// logMessage writes one debug line about a message: what it carried and, when the
+// decoder rejected it, why.
+func logMessage(ctx context.Context, logger *slog.Logger, remote netip.AddrPort, size int, result ipfix.Result, err error) {
+	attrs := []slog.Attr{
+		slog.String("from", remote.String()),
+		slog.Int("bytes", size),
+		slog.Uint64("observation_domain", uint64(result.ObservationDomain)),
+		slog.Uint64("sequence", uint64(result.Sequence)),
+		slog.Int("templates", result.Templates),
+		slog.Int("flow_records", len(result.Flows)),
+		slog.Int("options_records", result.OptionsRecords),
+		slog.Int("data_sets_dropped", result.DroppedDataSets),
+		slog.Uint64("records_lost", result.LostRecords),
+		slog.Bool("sequence_reset", result.SequenceReset),
+	}
+	if err != nil {
+		attrs = append(attrs, slog.String("error", err.Error()))
+		logger.LogAttrs(ctx, slog.LevelDebug, "message rejected", attrs...)
+		return
+	}
+	logger.LogAttrs(ctx, slog.LevelDebug, "message decoded", attrs...)
 }
