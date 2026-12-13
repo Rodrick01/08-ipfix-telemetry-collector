@@ -1,0 +1,8 @@
+# Binaries
+ipfix-collector
+*.exe
+*.test
+*.out
+
+# Local environment
+.env

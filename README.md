@@ -1,43 +1,45 @@
-# High-Performance IPFIX Telemetry Collector
+# 08-ipfix-telemetry-collector
 
-This laboratory demonstrates a production-grade **IPFIX (NetFlow v10) Collector** built entirely in Go. Designed for Tier-1 ISPs and large-scale datacenters, this telemetry aggregator is capable of ingesting massive UDP flow bursts, decoding binary structs with zero-memory-copy paradigms, and exposing aggregated metrics to Prometheus/Grafana for real-time observability.
+Skeleton of an IPFIX (NetFlow v10) collector in Go.
 
----
+**It receives and frames IPFIX messages. It does not decode flow records yet.**
 
-## 🌟 Enterprise-Grade Technical Features
+## What it does today
 
-### 1. ⚡ Zero-Copy Binary Decoding
-- **Memory Optimization:** Instead of creating intermediate Go structs for every packet, the decoder uses slice windowing and `encoding/binary` to extract integers and IPs directly from the raw byte buffer. This prevents the Garbage Collector from thrashing under heavy loads (e.g., 10+ Gbps flow sampling).
-- **Socket Buffer Tuning:** Modifies the OS-level UDP `ReadBuffer` explicitly up to 10MB to handle network micro-bursts without dropping packets at the kernel level.
+- Listens on UDP 4739.
+- Checks the IPFIX version, walks the sets of each message and tells template sets from
+  data sets.
+- Exposes Prometheus counters on `:2112/metrics`: packets received, parse errors, flows
+  processed and bytes.
+- Shuts down cleanly on SIGINT and SIGTERM.
+- `docker-compose.yml` adds Prometheus and a Grafana dashboard with two panels.
 
-### 2. 🛡️ Idempotent Template Caching
-- **State Resilience:** IPFIX separates "Templates" (data schemas) from the actual "Data Records". The collector uses `sync.RWMutex` to maintain an idempotent cache of templates per Observation Domain ID.
-- **Out-of-Order Handling:** If Data Records arrive before their corresponding templates (or if UDP packets are duplicated/lost), the decoder fails gracefully, dropping the record without corrupting internal states or crashing the daemon.
+## What it does not do yet
 
-### 3. 📊 SRE Observability (Prometheus)
-- **Thread-Safe Metrics:** Uses `promauto` to maintain thread-safe counters for bytes transferred, packet drops, and parsed flows.
-- **Graceful Shutdown:** Implements `context.Context` combined with `sync.WaitGroup` to capture OS interrupts (SIGTERM), ensuring the HTTP exporter and UDP sockets are cleanly flushed and closed before process termination.
+- Templates are not stored, so every data set is dropped.
+- The per-flow byte counter is fed with placeholder values, not with decoded fields.
+- No sequence number tracking and no options templates.
+- No tests.
 
-## 🛠️ Technology Stack
+## Status
 
-| Component | Technology |
-| :--- | :--- |
-| **Telemetry Protocol** | IPFIX (NetFlow v10) over UDP |
-| **Collector Daemon** | Go (`net.ListenUDP`, `context`, `sync`) |
-| **Metrics Exporter** | Prometheus Client Golang (`/metrics`) |
-| **Visualization** | Grafana (Auto-provisioned Dashboards) |
-| **Infrastructure** | Docker Compose |
+Checked on 2026-12-13 with Go 1.26.
 
-## 🚀 Usage Guide
+- `go build ./...` and `go vet ./...` pass.
+- It has not been run against a real exporter.
+- The container image build is not verified. The Dockerfile uses the Go 1.22 image while
+  `go.mod` asks for Go 1.25.
 
-### 1. Spin up the Telemetry Stack
-Start the Go Collector, Prometheus, and Grafana using Docker Compose:
+## Run
+
 ```bash
-docker-compose up -d --build
+go run ./cmd/ipfix-collector
+curl localhost:2112/metrics
 ```
 
-### 2. Verify Dashboards
-Navigate to Grafana (http://localhost:3000) (admin/admin). The `IPFIX Telemetry & SRE Metrics` dashboard will be automatically provisioned.
+## Next
 
-### 3. Inject Test Flows
-To test the collector, you can inject synthetic IPFIX traffic using tools like `tcpreplay` or a Python script targeting `udp://localhost:4739`. Watch the Prometheus counters (`ipfix_udp_packets_received_total`) increment in real-time.
+- A template cache per exporter and observation domain, with expiry.
+- Real decoding of data records.
+- Loss measured from the sequence number.
+- Flows written to ClickHouse, with tests and a benchmark.
