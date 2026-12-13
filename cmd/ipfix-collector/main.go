@@ -1,7 +1,10 @@
+// Command ipfix-collector listens for IPFIX messages on UDP and exposes Prometheus
+// counters about what it receives.
 package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,106 +20,103 @@ import (
 	"ipfix-telemetry-collector/internal/metrics"
 )
 
+const (
+	ipfixAddr   = ":4739" // the IANA port for IPFIX
+	metricsAddr = ":2112"
+
+	// maxDatagram is the largest UDP payload: a smaller buffer would cut long messages.
+	maxDatagram = 65535
+
+	// socketBuffer asks the kernel for room to absorb bursts.
+	socketBuffer = 10 << 20
+
+	// readTimeout lets the read loop notice that the context is done.
+	readTimeout = time.Second
+)
+
 func main() {
-	// 1. SRE Observability: Structured JSON Logging
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	logger.Info("Iniciando IPFIX Telemetry Collector")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// 2. Context Propagation & Graceful Shutdown
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	conn, err := listenUDP(ipfixAddr)
+	if err != nil {
+		logger.Error("opening the IPFIX socket failed", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if err := conn.SetReadBuffer(socketBuffer); err != nil {
+		logger.Warn("setting the socket buffer failed", slog.String("error", err.Error()))
+	}
 
-	var wg sync.WaitGroup
-
-	// 3. Levantar Endpoint de Prometheus
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
+	metricsServer := &http.Server{Addr: metricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
-	httpServer := &http.Server{
-		Addr:    ":2112",
-		Handler: mux,
-	}
+	var wg sync.WaitGroup
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		logger.Info("Prometheus metrics expuestas en :2112/metrics")
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error("Error en servidor HTTP Prometheus", slog.String("error", err.Error()))
+		logger.Info("serving metrics", slog.String("addr", metricsAddr))
+		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("the metrics server failed", slog.String("error", err.Error()))
+			stop()
 		}
 	}()
-
-	// 4. Iniciar UDP Listener de Alta Performance (Zero-Copy focus)
-	addr, err := net.ResolveUDPAddr("udp", ":4739") // Puerto estándar IPFIX
-	if err != nil {
-		logger.Error("Fallo resolviendo dirección UDP", slog.String("error", err.Error()))
-		os.Exit(1)
-	}
-
-	conn, err := net.ListenUDP("udp", addr)
-	if err != nil {
-		logger.Error("Fallo abriendo puerto UDP", slog.String("error", err.Error()))
-		os.Exit(1)
-	}
-
-	// Optimizaciones de SRE: Aumentar buffer del socket
-	if err := conn.SetReadBuffer(10485760); err != nil { // 10MB Buffer
-		logger.Warn("No se pudo configurar ReadBuffer UDP", slog.String("error", err.Error()))
-	}
-
-	decoder := ipfix.NewDecoder(logger)
-	logger.Info("Escuchando flujos IPFIX en UDP :4739")
-
-	// Pre-alocar buffer para evitar re-alocaciones en el loop
-	// Tamaño estándar MTU ~1500, usamos 2048
-	buf := make([]byte, 2048)
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer conn.Close()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				// Usamos un timeout corto en ReadFromUDP para no bloquear infinitamente y poder chequear <-ctx.Done()
-				conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-				n, remoteAddr, err := conn.ReadFromUDP(buf)
-
-				if err != nil {
-					if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-						continue // Timeout esperado
-					}
-					logger.Error("Error leyendo UDP", slog.String("error", err.Error()))
-					continue
-				}
-
-				metrics.PacketsReceived.Inc()
-
-				// Procesamiento Zero-Copy: pasamos el slice crudo
-				if err := decoder.ParseUDP(buf[:n], remoteAddr); err != nil {
-					logger.Debug("Fallo parseando IPFIX", slog.String("error", err.Error()))
-				}
-			}
-		}
+		logger.Info("listening for IPFIX", slog.String("addr", ipfixAddr))
+		readLoop(ctx, logger, conn, ipfix.NewDecoder(logger))
 	}()
 
-	// 5. Esperar Señal de Cierre
 	<-ctx.Done()
-	logger.Info("Recibida señal de apagado. Ejecutando graceful shutdown...")
+	logger.Info("shutting down")
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		logger.Error("Fallo al apagar servidor HTTP", slog.String("error", err.Error()))
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+		logger.Error("stopping the metrics server failed", slog.String("error", err.Error()))
 	}
 
 	wg.Wait()
-	logger.Info("IPFIX Telemetry Collector apagado correctamente.")
+	logger.Info("stopped")
+}
+
+func listenUDP(addr string) (*net.UDPConn, error) {
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return net.ListenUDP("udp", udpAddr)
+}
+
+// readLoop reads datagrams until ctx is done and hands each one to the decoder.
+func readLoop(ctx context.Context, logger *slog.Logger, conn *net.UDPConn, decoder *ipfix.Decoder) {
+	buf := make([]byte, maxDatagram)
+
+	for ctx.Err() == nil {
+		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+			logger.Error("setting the read deadline failed", slog.String("error", err.Error()))
+			return
+		}
+
+		n, remote, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				continue
+			}
+			logger.Error("reading from the socket failed", slog.String("error", err.Error()))
+			continue
+		}
+
+		metrics.PacketsReceived.Inc()
+		if err := decoder.ParseUDP(buf[:n], remote); err != nil {
+			logger.Debug("message rejected", slog.String("error", err.Error()), slog.String("from", remote.String()))
+		}
+	}
 }

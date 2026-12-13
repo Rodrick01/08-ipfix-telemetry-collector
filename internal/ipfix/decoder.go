@@ -1,3 +1,7 @@
+// Package ipfix parses IPFIX messages (RFC 7011).
+//
+// It is a skeleton: it validates the message header and walks the sets, but it does not
+// store templates or decode data records yet.
 package ipfix
 
 import (
@@ -10,33 +14,38 @@ import (
 	"ipfix-telemetry-collector/internal/metrics"
 )
 
-// Constantes IPFIX (RFC 7011)
 const (
-	IPFIXVersion = 10
-	HeaderLength = 16
+	ipfixVersion         = 10
+	headerLength         = 16
+	setHeaderLength      = 4
+	templateSetID        = 2
+	optionsTemplateSetID = 3
+	minDataSetID         = 256
 )
 
-// TemplateRecord representa un esquema cacheado para decodificar datos
+// FieldSpecifier is one field of a template.
+type FieldSpecifier struct {
+	InformationElementID uint16
+	FieldLength          uint16
+}
+
+// TemplateRecord describes the layout of the data records that use it.
 type TemplateRecord struct {
 	TemplateID uint16
 	FieldCount uint16
 	Fields     []FieldSpecifier
 }
 
-type FieldSpecifier struct {
-	InformationElementID uint16
-	FieldLength          uint16
-}
-
-// Decoder maneja el estado idempotente de la recepción de paquetes IPFIX
+// Decoder parses IPFIX messages and keeps the templates it has seen, by observation
+// domain and template ID.
 type Decoder struct {
 	logger *slog.Logger
 
-	// Caché de Templates: map[ObservationDomainID]map[TemplateID]TemplateRecord
 	mu        sync.RWMutex
 	templates map[uint32]map[uint16]*TemplateRecord
 }
 
+// NewDecoder returns a decoder with no templates.
 func NewDecoder(logger *slog.Logger) *Decoder {
 	return &Decoder{
 		logger:    logger,
@@ -44,91 +53,73 @@ func NewDecoder(logger *slog.Logger) *Decoder {
 	}
 }
 
-// ParseUDP payload crudo directamente del socket (Zero-Copy)
-func (d *Decoder) ParseUDP(payload []byte, remoteAddr net.Addr) error {
-	if len(payload) < HeaderLength {
+// ParseUDP parses one IPFIX message as it was read from a UDP datagram.
+func (d *Decoder) ParseUDP(payload []byte, remote net.Addr) error {
+	if len(payload) < headerLength {
 		metrics.ParseErrors.Inc()
-		return fmt.Errorf("paquete demasiado corto: %d bytes", len(payload))
+		return fmt.Errorf("message too short: %d bytes", len(payload))
 	}
 
-	// 1. Parsear Header IPFIX
 	version := binary.BigEndian.Uint16(payload[0:2])
-	if version != IPFIXVersion {
+	if version != ipfixVersion {
 		metrics.ParseErrors.Inc()
-		return fmt.Errorf("versión no soportada, se esperaba v10, llegó: %d", version)
+		return fmt.Errorf("unsupported version %d, want %d", version, ipfixVersion)
 	}
 
-	// length := binary.BigEndian.Uint16(payload[2:4])
-	// exportTime := binary.BigEndian.Uint32(payload[4:8])
-	// seqNum := binary.BigEndian.Uint32(payload[8:12])
-	observationDomainID := binary.BigEndian.Uint32(payload[12:16])
+	// Bytes 2 to 12 hold the message length, the export time and the sequence number.
+	// None of them is used yet.
+	domainID := binary.BigEndian.Uint32(payload[12:16])
 
-	offset := HeaderLength
-
-	// 2. Iterar sobre los Sets
-	for offset < len(payload) {
-		if offset+4 > len(payload) {
-			break
-		}
+	offset := headerLength
+	for offset+setHeaderLength <= len(payload) {
 		setID := binary.BigEndian.Uint16(payload[offset : offset+2])
-		setLength := binary.BigEndian.Uint16(payload[offset+2 : offset+4])
+		setLength := int(binary.BigEndian.Uint16(payload[offset+2 : offset+4]))
 
-		if setLength < 4 {
+		if setLength < setHeaderLength {
 			metrics.ParseErrors.Inc()
-			return fmt.Errorf("longitud de Set inválida")
+			return fmt.Errorf("invalid set length %d", setLength)
 		}
-		if offset+int(setLength) > len(payload) {
-			break
-		}
-
-		setPayload := payload[offset+4 : offset+int(setLength)]
-
-		if setID == 2 || setID == 3 {
-			// Es un Template Set o Options Template Set
-			d.parseTemplateSet(observationDomainID, setPayload)
-		} else if setID > 255 {
-			// Data Set
-			d.parseDataSet(observationDomainID, setID, setPayload)
+		if offset+setLength > len(payload) {
+			metrics.ParseErrors.Inc()
+			return fmt.Errorf("set %d runs past the end of the message", setID)
 		}
 
-		offset += int(setLength)
+		body := payload[offset+setHeaderLength : offset+setLength]
+		switch {
+		case setID == templateSetID || setID == optionsTemplateSetID:
+			d.parseTemplateSet(domainID, body)
+		case setID >= minDataSetID:
+			d.parseDataSet(domainID, setID, body)
+		}
+
+		offset += setLength
 	}
 
 	return nil
 }
 
-func (d *Decoder) parseTemplateSet(domainID uint32, payload []byte) {
+// parseTemplateSet is a placeholder. It makes room for the observation domain, but it
+// does not read or store the template records.
+func (d *Decoder) parseTemplateSet(domainID uint32, _ []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if _, exists := d.templates[domainID]; !exists {
+	if _, ok := d.templates[domainID]; !ok {
 		d.templates[domainID] = make(map[uint16]*TemplateRecord)
 	}
-
-	// Simplificación para la prueba: Guardar template de forma idempotente
-	// En producción, se parsea FieldCount y Fields[]
-	d.logger.Debug("Template Set recibido y cacheado de forma idempotente", slog.Any("domainID", domainID))
+	d.logger.Debug("template set received, not stored", slog.Uint64("domain", uint64(domainID)))
 }
 
-func (d *Decoder) parseDataSet(domainID uint32, templateID uint16, payload []byte) {
+// parseDataSet looks up the template of a data set. No template is stored yet, so every
+// data set is counted as dropped. The records themselves are not decoded.
+func (d *Decoder) parseDataSet(domainID uint32, templateID uint16, _ []byte) {
 	d.mu.RLock()
-	domainTemplates, ok := d.templates[domainID]
+	template := d.templates[domainID][templateID]
 	d.mu.RUnlock()
 
-	if !ok || domainTemplates[templateID] == nil {
-		// No tenemos el template aún (Drop Idempotente)
-		d.logger.Debug("Data Set ignorado, falta Template cacheado", slog.Int("templateID", int(templateID)))
+	if template == nil {
+		metrics.DataSetsDropped.Inc()
 		return
 	}
-
-	// Aquí decodificamos según el Template.
-	// Para el propósito del Lab, mockeamos la extracción de IPs y Bytes y lo empujamos a Prometheus.
 	metrics.FlowsProcessed.Inc()
-
-	// Mocking una extracción de bytes
-	srcIP := "10.0.0.1"
-	dstIP := "192.168.1.100"
-	bytesTransferidos := float64(len(payload) * 10) // Simulado
-
-	metrics.BytesProcessed.WithLabelValues(srcIP, dstIP).Add(bytesTransferidos)
 }

@@ -1,3 +1,4 @@
+// Package metrics holds the Prometheus metrics of the collector.
 package metrics
 
 import (
@@ -6,27 +7,33 @@ import (
 )
 
 var (
-	// PacketsReceived counts the total UDP IPFIX packets received
+	// PacketsReceived counts the UDP datagrams read from the socket.
 	PacketsReceived = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "ipfix_udp_packets_received_total",
-		Help: "The total number of UDP IPFIX packets received",
+		Help: "UDP datagrams received on the IPFIX port.",
 	})
 
-	// FlowsProcessed counts the total IPFIX data records (flows) processed
-	FlowsProcessed = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "ipfix_flows_processed_total",
-		Help: "The total number of IPFIX data records processed",
-	})
-
-	// BytesProcessed counts the total bytes recorded in the flows, labeled by Src and Dst IP
-	BytesProcessed = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "ipfix_bytes_processed_total",
-		Help: "Total bytes processed in IPFIX flows",
-	}, []string{"src_ip", "dst_ip"})
-
-	// ParseErrors counts decoding errors
+	// ParseErrors counts the messages that could not be parsed.
 	ParseErrors = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "ipfix_parse_errors_total",
-		Help: "The total number of IPFIX parsing errors",
+		Help: "IPFIX messages rejected by the parser.",
 	})
+
+	// DataSetsDropped counts the data sets that arrived without a known template.
+	DataSetsDropped = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ipfix_data_sets_dropped_total",
+		Help: "Data sets dropped because their template is not known.",
+	})
+
+	// FlowsProcessed counts the data sets that matched a template.
+	FlowsProcessed = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ipfix_flows_processed_total",
+		Help: "Data sets matched to a template.",
+	})
+
+	// BytesProcessed is not fed yet: it needs the records to be decoded.
+	BytesProcessed = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ipfix_bytes_processed_total",
+		Help: "Bytes reported by the decoded flow records.",
+	}, []string{"src_ip", "dst_ip"})
 )
