@@ -2,19 +2,51 @@
   "title": "IPFIX collector",
   "panels": [
     {
-      "type": "stat",
-      "title": "UDP Packets Received",
-      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 0 },
+      "type": "timeseries",
+      "title": "Flow records per second",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "targets": [
-        { "expr": "sum(rate(ipfix_udp_packets_received_total[1m]))", "legendFormat": "Packets/sec" }
+        { "expr": "sum by (exporter) (rate(ipfix_flow_records_total[1m]))", "legendFormat": "{{exporter}}" }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Bandwidth per Flow (Bytes/sec)",
-      "gridPos": { "h": 8, "w": 18, "x": 6, "y": 0 },
+      "title": "Traffic by protocol (bits per second)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "targets": [
-        { "expr": "sum by (src_ip, dst_ip) (rate(ipfix_bytes_processed_total[1m]))", "legendFormat": "{{src_ip}} -> {{dst_ip}}" }
+        { "expr": "sum by (protocol) (rate(ipfix_flow_bytes_total[1m])) * 8", "legendFormat": "{{protocol}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Records lost per second",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "sum by (exporter) (rate(ipfix_records_lost_total[1m]))", "legendFormat": "{{exporter}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Data sets dropped per second",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
+      "targets": [
+        { "expr": "sum by (exporter) (rate(ipfix_data_sets_dropped_total[1m]))", "legendFormat": "{{exporter}}" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Templates known",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 8 },
+      "targets": [
+        { "expr": "ipfix_templates_known", "legendFormat": "templates" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Parse errors per second",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 12 },
+      "targets": [
+        { "expr": "rate(ipfix_parse_errors_total[1m])", "legendFormat": "errors" }
       ]
     }
   ],
