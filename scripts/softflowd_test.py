@@ -449,7 +449,8 @@ def main():
     group(f"the {len(datagrams)} datagrams softflowd exported, in hexadecimal", "\n".join(payload.hex() for payload in datagrams))
 
     if error is None and not checks.failures:
-        print(f"ok: {checks.passed} checks passed with softflowd counting one packet in {args.sampling}")
+        counting = "every packet" if args.sampling == 1 else f"one packet in {args.sampling}"
+        print(f"ok: {checks.passed} checks passed with softflowd counting {counting}")
         shutil.rmtree(work, ignore_errors=True)
         return 0
 

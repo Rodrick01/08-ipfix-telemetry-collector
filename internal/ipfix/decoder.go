@@ -73,7 +73,8 @@ type Result struct {
 	Templates int
 
 	// OptionsRecords counts the data records described by an options template. They
-	// carry no flow: the decoder takes the sampling rate from the ones that announce one.
+	// carry no flow: the decoder takes from them the sampling rate and the start time of
+	// the exporter, when they announce one.
 	OptionsRecords int
 
 	// DroppedDataSets counts the data sets whose template is not known.
