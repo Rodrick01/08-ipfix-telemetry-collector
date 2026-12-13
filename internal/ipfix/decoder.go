@@ -50,6 +50,12 @@ type stream struct {
 	// samplers holds the sampling rates announced in options records.
 	samplers map[samplerKey]sampler
 
+	// systemInit is when the exporter says it started, from an options record. Flow
+	// times given as uptime are counted from it. It is zero while unknown, and it expires
+	// like a template when systemInitSeen, the time it last arrived, gets old.
+	systemInit     time.Time
+	systemInitSeen time.Time
+
 	// next is the sequence number expected in the next message. It is only meaningful
 	// while synced is true.
 	next   uint32
@@ -233,9 +239,9 @@ func (d *Decoder) Templates() int {
 	return total
 }
 
-// Sweep forgets the templates and sampling rates that expired and the exporters left
-// without any template. Call it from time to time, so an exporter that went away does not
-// hold memory forever.
+// Sweep forgets what expired, which is templates, sampling rates and the start time of an
+// exporter, and the exporters left without any template. Call it from time to time, so an
+// exporter that went away does not hold memory forever.
 func (d *Decoder) Sweep() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -251,6 +257,9 @@ func (d *Decoder) Sweep() {
 			if now.Sub(known.seen) > d.lifetime {
 				delete(st.samplers, selector)
 			}
+		}
+		if now.Sub(st.systemInitSeen) > d.lifetime {
+			st.systemInit = time.Time{}
 		}
 		if len(st.templates) == 0 {
 			delete(d.streams, key)
@@ -314,7 +323,8 @@ func (st *stream) lookup(id uint16, now time.Time, lifetime time.Duration) *Temp
 }
 
 // decodeDataSet decodes every record of a data set. A flow record is added to the result
-// with the sampling rate that applies to it. An options record is counted, and what it
+// with the sampling rate that applies to it, and with its times dated when it gives them
+// as uptime. An options record is counted, and the sampling rate or the start time it
 // announces is remembered in st. Bytes left over that cannot hold a record are padding.
 func (d *Decoder) decodeDataSet(st *stream, content []byte, template *Template, base Flow, now time.Time, result *Result) error {
 	if !template.IsOptions() {
@@ -332,10 +342,12 @@ func (d *Decoder) decodeDataSet(st *stream, content []byte, template *Template, 
 
 		if template.IsOptions() {
 			result.OptionsRecords++
+			st.learnSystemInit(&rec.uptime, now)
 			if err := st.learnSampling(&rec.sampling, now); err != nil {
 				return err
 			}
 		} else {
+			st.resolveTimes(&rec, now, d.lifetime)
 			rec.flow.SamplingRate = st.samplingRate(&rec.sampling, now, d.lifetime)
 			result.Flows = append(result.Flows, rec.flow)
 		}

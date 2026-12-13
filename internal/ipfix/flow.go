@@ -8,8 +8,9 @@ import (
 )
 
 // Information elements this collector reads into a flow. The IDs come from the IANA
-// IPFIX registry. The ones about sampling are in sampling.go. Every other element is
-// skipped by its length.
+// IPFIX registry. The ones about sampling are in sampling.go and the ones about times
+// counted from the start of the exporter in uptime.go. Every other element is skipped by
+// its length.
 const (
 	ieOctetDeltaCount          = 1
 	iePacketDeltaCount         = 2
@@ -71,11 +72,13 @@ func (f *Flow) Scale() float64 {
 	return 1
 }
 
-// record is what one data record carried: the flow, and the sampling elements, which
-// need the state of the exporter to become a rate.
+// record is what one data record carried: the flow, and the elements that need the state
+// of the exporter to be understood, which are the ones about sampling and the times
+// counted from the start of the exporter.
 type record struct {
 	flow     Flow
 	sampling samplingElements
+	uptime   uptimeElements
 }
 
 // decodeRecord reads one record laid out as t from the start of b. It fills rec with the
@@ -151,6 +154,18 @@ func (r *record) set(id uint16, value []byte) {
 		f.Start = date(unsigned(value), 1)
 	case ieFlowEndMilliseconds:
 		f.End = date(unsigned(value), 1)
+
+	case ieFlowStartSysUpTime:
+		r.uptime.start = uint32(unsigned(value))
+		r.uptime.hasStart = true
+	case ieFlowEndSysUpTime:
+		r.uptime.end = uint32(unsigned(value))
+		r.uptime.hasEnd = true
+	case ieSystemInitTimeMilliseconds:
+		// Zero is what an exporter sends when it does not know: nothing started in 1970.
+		if started := unsigned(value); started != 0 {
+			r.uptime.systemInit = date(started, 1)
+		}
 
 	case ieSamplingInterval, ieSamplerRandomInterval:
 		r.sampling.interval = unsigned(value)

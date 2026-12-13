@@ -470,11 +470,14 @@ func FuzzDecode(f *testing.F) {
 		set(257, join(octets(4, 15), octets(8, 0x3f847ae147ae147b), octets(4, 1500))),
 	))
 
-	// Times in seconds and in milliseconds.
+	// Times in seconds and in milliseconds, and counted from the start of the exporter.
 	f.Add(message(0, 1,
 		set(templateSetID, templateRecord(400, Field{ID: ieFlowStartMilliseconds, Length: 8}, Field{ID: ieFlowEndSeconds, Length: 4})),
 		set(400, join(octets(8, 1_700_000_000_500), octets(4, 1_700_000_060))),
 	))
+	startTemplate, startData := systemInitOptions(testSystemInit)
+	f.Add(message(0, 1, set(templateSetID, templateRecord(256, uptimeFields...)), startTemplate, startData,
+		set(256, uptimeRecord(time.Second, 5*time.Second))))
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		d := NewDecoder(0)
