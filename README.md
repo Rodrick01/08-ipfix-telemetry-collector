@@ -190,8 +190,9 @@ python3 scripts/softflowd_test.py --collector ./ipfix-collector --sampling 10
 ```
 
 `go test -bench=Decode ./internal/ipfix` measures the decoder, and CI runs it on every
-push. On a GitHub-hosted runner a message of 20 records takes about 1.3 microseconds on
-one core; the log of each run has the current figure.
+push. On GitHub-hosted runners a message of 20 records took between 1.3 and 2
+microseconds on one core, depending on the machine; the log of each run has the current
+figure.
 
 ## Limits
 
