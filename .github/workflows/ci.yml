@@ -62,20 +62,43 @@ jobs:
           done
           docker logs collector
           exit 1
-      - name: Send one IPFIX message and read the counters
+      - name: Send the demo messages and read the counters
         run: |
+          # expect waits until a line of /metrics matches the pattern.
+          expect() {
+            for attempt in $(seq 1 20); do
+              curl -sf localhost:2112/metrics | grep -Eq "$1" && return 0
+              sleep 0.5
+            done
+            echo "no metric matches $1"
+            curl -s localhost:2112/metrics | grep ipfix_ || true
+            docker logs collector
+            return 1
+          }
+          flows() { docker logs collector 2>/dev/null; }
+
+          # Two flows: 1500 bytes of TCP in 3 packets and 120 bytes of UDP in 2 packets.
           python3 scripts/send_ipfix.py 127.0.0.1 4739
-          for attempt in $(seq 1 20); do
-            if curl -sf localhost:2112/metrics | grep -Eq '^ipfix_flow_records_total\{exporter="[^"]+"\} 2$'; then
-              curl -sf localhost:2112/metrics | grep -E '^ipfix_(flow|templates|records|data_sets|parse)'
-              echo "--- flows written by the collector"
-              docker logs collector 2>/dev/null
-              test "$(docker logs collector 2>/dev/null | grep -c '"src_addr"')" = 2
-              exit 0
-            fi
-            sleep 0.5
-          done
-          echo "the flow counter never reached 2"
-          curl -s localhost:2112/metrics | grep ipfix_ || true
-          docker logs collector
-          exit 1
+          expect '^ipfix_flow_records_total\{exporter="[^"]+"\} 2$'
+          expect '^ipfix_flow_bytes_total\{exporter="[^"]+",protocol="tcp"\} 1500$'
+          expect '^ipfix_flow_packets_total\{exporter="[^"]+",protocol="tcp"\} 3$'
+          expect '^ipfix_flow_packets_total\{exporter="[^"]+",protocol="udp"\} 2$'
+          expect '^ipfix_flow_estimated_bytes_total\{exporter="[^"]+",protocol="tcp"\} 1500$'
+
+          # The same two flows from an exporter that counts one packet in 100.
+          python3 scripts/send_ipfix.py 127.0.0.1 4739 --sampling 100
+          expect '^ipfix_flow_records_total\{exporter="[^"]+"\} 4$'
+          expect '^ipfix_sampling_rate\{exporter="[^"]+"\} 100$'
+          expect '^ipfix_flow_bytes_total\{exporter="[^"]+",protocol="tcp"\} 3000$'
+          expect '^ipfix_flow_estimated_bytes_total\{exporter="[^"]+",protocol="tcp"\} 151500$'
+          expect '^ipfix_flow_estimated_packets_total\{exporter="[^"]+",protocol="udp"\} 202$'
+          expect '^ipfix_parse_errors_total 0$'
+
+          curl -sf localhost:2112/metrics | grep -E '^ipfix_'
+          echo "--- flows written by the collector"
+          flows
+          test "$(flows | grep -c '"src_port":51000,"dst_port":443,"protocol":6,"bytes":1500,"packets":3')" = 2
+          test "$(flows | grep -c '"src_port":53124,"dst_port":53,"protocol":17,"bytes":120,"packets":2')" = 2
+          test "$(flows | grep -c '"sampling_rate":0,')" = 2
+          test "$(flows | grep -c '"sampling_rate":100,')" = 2
+          test "$(flows | grep -c '"start":"[^"]*","end":"[^"]*"')" = 4
