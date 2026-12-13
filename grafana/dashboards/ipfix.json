@@ -11,10 +11,10 @@
     },
     {
       "type": "timeseries",
-      "title": "Traffic by protocol (bits per second)",
+      "title": "Estimated traffic by protocol (bits per second, sampling rate applied)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "targets": [
-        { "expr": "sum by (protocol) (rate(ipfix_flow_bytes_total[1m])) * 8", "legendFormat": "{{protocol}}" }
+        { "expr": "sum by (protocol) (rate(ipfix_flow_estimated_bytes_total[1m])) * 8", "legendFormat": "{{protocol}}" }
       ]
     },
     {
@@ -47,6 +47,22 @@
       "gridPos": { "h": 4, "w": 8, "x": 16, "y": 12 },
       "targets": [
         { "expr": "rate(ipfix_parse_errors_total[1m])", "legendFormat": "errors" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Traffic as the exporters report it (bits per second, before the sampling rate)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "sum by (exporter) (rate(ipfix_flow_bytes_total[1m])) * 8", "legendFormat": "{{exporter}}" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Sampling rate by exporter (one packet in N, 0 when not announced)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "expr": "ipfix_sampling_rate", "legendFormat": "{{exporter}}" }
       ]
     }
   ],

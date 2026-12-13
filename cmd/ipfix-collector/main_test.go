@@ -34,11 +34,42 @@ func ipfixMessage() []byte {
 		10, 0, 0, 3, 10, 0, 0, 4, 17, 0, 0, 0, 120, // 120 bytes of UDP
 	}
 
+	return withHeader(0, template, data)
+}
+
+// sampledMessage builds the message that follows ipfixMessage: the exporter announces
+// that it counts one packet in 100, in an options record with samplingPacketInterval and
+// samplingPacketSpace, and sends one more record of template 256.
+func sampledMessage() []byte {
+	optionsTemplate := []byte{
+		0, 3, 0, 22, // options template set, 22 bytes
+		1, 1, 0, 3, // template 257, three fields
+		0, 1, // one of them is the scope
+		0, 149, 0, 4, // observationDomainId, the scope
+		1, 49, 0, 4, // samplingPacketInterval
+		1, 50, 0, 4, // samplingPacketSpace
+	}
+	options := []byte{
+		1, 1, 0, 16, // data set 257, 16 bytes
+		0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 99, // one packet counted, 99 skipped
+	}
+	data := []byte{
+		1, 0, 0, 17, // data set 256, 17 bytes
+		10, 0, 0, 5, 10, 0, 0, 6, 6, 0, 0, 5, 220, // 1500 bytes of TCP
+	}
+	// Two data records went out before this message.
+	return withHeader(2, optionsTemplate, options, data)
+}
+
+// withHeader puts a message header in front of the sets.
+func withHeader(sequence uint32, sets ...[]byte) []byte {
 	msg := make([]byte, 16)
 	binary.BigEndian.PutUint16(msg[0:2], 10)
 	binary.BigEndian.PutUint32(msg[4:8], 1_700_000_000)
-	msg = append(msg, template...)
-	msg = append(msg, data...)
+	binary.BigEndian.PutUint32(msg[8:12], sequence)
+	for _, set := range sets {
+		msg = append(msg, set...)
+	}
 	binary.BigEndian.PutUint16(msg[2:4], uint16(len(msg)))
 	return msg
 }
@@ -62,8 +93,9 @@ func scrape(t *testing.T, url, prefix string) (string, bool) {
 	return "", false
 }
 
-// TestCollectorEndToEnd starts the collector on loopback, sends it one IPFIX message over
-// UDP and reads the result from /metrics and from the flow file.
+// TestCollectorEndToEnd starts the collector on loopback and sends it two IPFIX messages
+// over UDP: two flows, then the announcement of a sampling rate and one more flow. It
+// reads the result from /metrics and from the flow file.
 func TestCollectorEndToEnd(t *testing.T) {
 	flowsPath := filepath.Join(t.TempDir(), "flows.jsonl")
 	cfg := config{listen: "127.0.0.1:0", metricsListen: "127.0.0.1:0", flows: flowsPath}
@@ -95,27 +127,39 @@ func TestCollectorEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	defer conn.Close()
-	if _, err := conn.Write(ipfixMessage()); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	for _, msg := range [][]byte{ipfixMessage(), sampledMessage()} {
+		if _, err := conn.Write(msg); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
 
+	// The first two flows arrived before any sampling rate, so their estimate is what
+	// they report. The third one reports 1500 bytes and stands for 150000.
 	metricsURL := fmt.Sprintf("http://%s/metrics", bound.metrics)
 	want := map[string]string{
-		`ipfix_flow_records_total{exporter="127.0.0.1"}`:              "2",
-		`ipfix_templates_received_total{exporter="127.0.0.1"}`:        "1",
-		`ipfix_flow_bytes_total{exporter="127.0.0.1",protocol="tcp"}`: "1500",
-		`ipfix_flow_bytes_total{exporter="127.0.0.1",protocol="udp"}`: "120",
-		`ipfix_templates_known`:                                       "1",
+		`ipfix_flow_records_total{exporter="127.0.0.1"}`:                        "3",
+		`ipfix_templates_received_total{exporter="127.0.0.1"}`:                  "2",
+		`ipfix_options_records_total{exporter="127.0.0.1"}`:                     "1",
+		`ipfix_flow_bytes_total{exporter="127.0.0.1",protocol="tcp"}`:           "3000",
+		`ipfix_flow_bytes_total{exporter="127.0.0.1",protocol="udp"}`:           "120",
+		`ipfix_flow_estimated_bytes_total{exporter="127.0.0.1",protocol="tcp"}`: "151500",
+		`ipfix_flow_estimated_bytes_total{exporter="127.0.0.1",protocol="udp"}`: "120",
+		`ipfix_flow_records_without_sampling_rate_total{exporter="127.0.0.1"}`:  "2",
+		`ipfix_sampling_rate{exporter="127.0.0.1"}`:                             "100",
+		`ipfix_records_lost_total{exporter="127.0.0.1"}`:                        "0",
+		`ipfix_sequence_resets_total{exporter="127.0.0.1"}`:                     "0",
+		`ipfix_parse_errors_total`:                                              "0",
+		`ipfix_templates_known`:                                                 "2",
 	}
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		value, found := scrape(t, metricsURL, `ipfix_flow_records_total{exporter="127.0.0.1"}`)
-		if found && value == "2" {
+		if found && value == "3" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the flow counter never reached 2 (found=%v, value=%q)", found, value)
+			t.Fatalf("the flow counter never reached 3 (found=%v, value=%q)", found, value)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -140,19 +184,28 @@ func TestCollectorEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("got %d flow lines, want 2: %q", len(lines), content)
+	if len(lines) != 3 {
+		t.Fatalf("got %d flow lines, want 3: %q", len(lines), content)
 	}
-	var first struct {
-		SrcAddr  string `json:"src_addr"`
-		DstAddr  string `json:"dst_addr"`
-		Protocol int    `json:"protocol"`
-		Bytes    int    `json:"bytes"`
+	type flowLine struct {
+		SrcAddr      string  `json:"src_addr"`
+		DstAddr      string  `json:"dst_addr"`
+		Protocol     int     `json:"protocol"`
+		Bytes        int     `json:"bytes"`
+		SamplingRate float64 `json:"sampling_rate"`
 	}
+	var first, third flowLine
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
 		t.Fatalf("the first flow line is not JSON: %v", err)
 	}
-	if first.SrcAddr != "10.0.0.1" || first.DstAddr != "10.0.0.2" || first.Protocol != 6 || first.Bytes != 1500 {
-		t.Errorf("got %+v", first)
+	if err := json.Unmarshal([]byte(lines[2]), &third); err != nil {
+		t.Fatalf("the third flow line is not JSON: %v", err)
+	}
+	if want := (flowLine{"10.0.0.1", "10.0.0.2", 6, 1500, 0}); first != want {
+		t.Errorf("got %+v, want %+v", first, want)
+	}
+	// The flow keeps the bytes the exporter reported and says how they were sampled.
+	if want := (flowLine{"10.0.0.5", "10.0.0.6", 6, 1500, 100}); third != want {
+		t.Errorf("got %+v, want %+v", third, want)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"ipfix-telemetry-collector/internal/ipfix"
@@ -44,11 +45,67 @@ func TestObserveLabelsByExporterAndProtocol(t *testing.T) {
 		{"tcp packets", testutil.ToFloat64(flowPackets.WithLabelValues("198.51.100.7", "tcp")), 4},
 		{"udp bytes", testutil.ToFloat64(flowBytes.WithLabelValues("198.51.100.7", "udp")), 120},
 		{"other bytes", testutil.ToFloat64(flowBytes.WithLabelValues("198.51.100.7", "other")), 40},
+		// Without a sampling rate the estimate is the reported count.
+		{"tcp bytes estimated", testutil.ToFloat64(flowEstimatedBytes.WithLabelValues("198.51.100.7", "tcp")), 2000},
+		{"flow records without a rate", testutil.ToFloat64(flowRecordsWithoutRate.WithLabelValues("198.51.100.7")), 4},
 	}
 	for _, check := range checks {
 		if check.got != check.want {
 			t.Errorf("%s: got %v, want %v", check.name, check.got, check.want)
 		}
+	}
+}
+
+func TestObserveKeepsReportedAndEstimatedTrafficApart(t *testing.T) {
+	exporter := netip.MustParseAddr("198.51.100.8")
+	value := func(counter *prometheus.CounterVec, protocol string) float64 {
+		return testutil.ToFloat64(counter.WithLabelValues("198.51.100.8", protocol))
+	}
+
+	// The exporter samples one packet in 100 and has announced it for the TCP flows. The
+	// UDP flow arrived without a rate.
+	Observe(exporter, ipfix.Result{
+		KnownExporter: true,
+		Flows: []ipfix.Flow{
+			{Protocol: 17, Bytes: 120, Packets: 1},
+			{Protocol: 6, Bytes: 1500, Packets: 3, SamplingRate: 100},
+			{Protocol: 6, Bytes: 500, Packets: 1, SamplingRate: 100},
+		},
+	})
+
+	checks := []struct {
+		name string
+		got  float64
+		want float64
+	}{
+		{"tcp bytes as reported", value(flowBytes, "tcp"), 2000},
+		{"tcp packets as reported", value(flowPackets, "tcp"), 4},
+		{"tcp bytes estimated", value(flowEstimatedBytes, "tcp"), 200000},
+		{"tcp packets estimated", value(flowEstimatedPackets, "tcp"), 400},
+		{"udp bytes as reported", value(flowBytes, "udp"), 120},
+		{"udp bytes estimated", value(flowEstimatedBytes, "udp"), 120},
+		{"udp packets estimated", value(flowEstimatedPackets, "udp"), 1},
+		{"flow records without a rate", testutil.ToFloat64(flowRecordsWithoutRate.WithLabelValues("198.51.100.8")), 1},
+		{"sampling rate", testutil.ToFloat64(samplingRate.WithLabelValues("198.51.100.8")), 100},
+	}
+	for _, check := range checks {
+		if check.got != check.want {
+			t.Errorf("%s: got %v, want %v", check.name, check.got, check.want)
+		}
+	}
+
+	// A later message without a rate brings the gauge back to zero, and one that says
+	// every packet is counted sets it to one.
+	Observe(exporter, ipfix.Result{KnownExporter: true, Flows: []ipfix.Flow{{Protocol: 6, Bytes: 40, Packets: 1}}})
+	if got := testutil.ToFloat64(samplingRate.WithLabelValues("198.51.100.8")); got != 0 {
+		t.Errorf("got a sampling rate of %v after a flow without one, want 0", got)
+	}
+	Observe(exporter, ipfix.Result{KnownExporter: true, Flows: []ipfix.Flow{{Protocol: 6, Bytes: 40, Packets: 1, SamplingRate: 1}}})
+	if got := testutil.ToFloat64(samplingRate.WithLabelValues("198.51.100.8")); got != 1 {
+		t.Errorf("got a sampling rate of %v after an unsampled flow, want 1", got)
+	}
+	if got, want := value(flowEstimatedBytes, "tcp"), 200080.0; got != want {
+		t.Errorf("got %v estimated tcp bytes, want %v", got, want)
 	}
 }
 
