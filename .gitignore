@@ -1,5 +1,5 @@
-# Binaries
-ipfix-collector
+# Binaries. The leading slash keeps the pattern from matching cmd/ipfix-collector.
+/ipfix-collector
 *.exe
 *.test
 *.out
